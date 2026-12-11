@@ -10,7 +10,7 @@ use thiserror::Error;
 
 #[allow(unused_imports)]
 pub use model::{
-    CompileTarget, Config, CStandard, CxxStandard, CustomTarget, Profile, TargetDef, Toolchain,
+    CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, TargetDef, Toolchain,
     WarningLevel,
 };
 
@@ -20,7 +20,9 @@ pub const MANIFEST_NAME: &str = "cbuild.toml";
 pub enum ConfigError {
     #[error("unknown target `{0}` in `deps` of target `{1}`")]
     UnknownDep(String, String),
-    #[error("target `{0}` cannot depend on `{1}` (only static, shared, and interface targets can be dependencies)")]
+    #[error(
+        "target `{0}` cannot depend on `{1}` (only static, shared, and interface targets can be dependencies)"
+    )]
     InvalidDepKind(String, String),
     #[error("dependency cycle detected: {}", .0.join(" -> "))]
     Cycle(Vec<String>),
@@ -49,9 +51,7 @@ impl Resolved {
     pub fn default_target(&self) -> Result<&str> {
         match &self.config.project.default_target {
             Some(name) => Ok(name),
-            None if self.config.target.len() == 1 => {
-                Ok(self.config.target.keys().next().unwrap())
-            }
+            None if self.config.target.len() == 1 => Ok(self.config.target.keys().next().unwrap()),
             None => Err(ConfigError::NoTargets.into()),
         }
     }
@@ -61,8 +61,7 @@ pub fn load(root: &Path) -> Result<Resolved> {
     let manifest = root.join(MANIFEST_NAME);
     let text = std::fs::read_to_string(&manifest)
         .with_context(|| format!("failed to read {}", manifest.display()))?;
-    parse(&text)
-        .with_context(|| format!("failed to parse {}", manifest.display()))
+    parse(&text).with_context(|| format!("failed to parse {}", manifest.display()))
 }
 
 pub fn parse(text: &str) -> Result<Resolved> {
@@ -143,7 +142,6 @@ fn validate(resolved: &Resolved) -> Result<()> {
                 return Err(ConfigError::InvalidDepKind(name.clone(), dep.clone()).into());
             }
         }
-
     }
 
     if let Some(default_target) = &config.project.default_target {
@@ -165,7 +163,10 @@ fn detect_cycles(targets: &BTreeMap<String, TargetDef>) -> Result<()> {
         Done,
     }
 
-    let mut mark: BTreeMap<&str, Mark> = targets.keys().map(|k| (k.as_str(), Mark::Unvisited)).collect();
+    let mut mark: BTreeMap<&str, Mark> = targets
+        .keys()
+        .map(|k| (k.as_str(), Mark::Unvisited))
+        .collect();
     let mut stack: Vec<&str> = Vec::new();
 
     for name in targets.keys() {
@@ -182,7 +183,9 @@ fn detect_cycles(targets: &BTreeMap<String, TargetDef>) -> Result<()> {
             Mark::Done => return Ok(()),
             Mark::InProgress => {
                 let cycle = stack.clone();
-                return Err(ConfigError::Cycle(cycle.into_iter().map(str::to_owned).collect()).into());
+                return Err(
+                    ConfigError::Cycle(cycle.into_iter().map(str::to_owned).collect()).into(),
+                );
             }
             Mark::Unvisited => {}
         }

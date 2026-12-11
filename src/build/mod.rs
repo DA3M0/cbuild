@@ -35,9 +35,12 @@ pub fn cmd_build(
         TargetDef::Executable(_) | TargetDef::Static(_) | TargetDef::Shared(_) => {}
         TargetDef::Interface(_) => {
             println!("nothing to build for `{target_name}`");
-            return Ok(BuildSummary { rebuilt: 0, reused: 0 });
+            return Ok(BuildSummary {
+                rebuilt: 0,
+                reused: 0,
+            });
         }
-        TargetDef::Custom(_) => bail!("custom targets are not supported yet (Step 8)"),
+        TargetDef::Custom(_) => {}
     }
 
     let tc = crate::toolchain::Toolchain::detect(&resolved.config.toolchain)
@@ -57,10 +60,7 @@ pub fn cmd_build(
         }
     }
 
-    let state_dir = root
-        .join("build")
-        .join(profile_name)
-        .join(".cbuild");
+    let state_dir = root.join("build").join(profile_name).join(".cbuild");
     std::fs::create_dir_all(&state_dir)?;
     let state = crate::state::State::open(&state_dir.join("state"))?;
 
@@ -103,9 +103,7 @@ pub fn cmd_run(
     let binary = {
         let resolved = config::load(root)?;
         let target_name = resolve_target(&resolved, target_arg)?;
-        root.join("build")
-            .join(profile_name)
-            .join(target_name)
+        root.join("build").join(profile_name).join(target_name)
     };
     let status = Command::new(&binary)
         .args(args)
@@ -173,10 +171,7 @@ fn print_dot(resolved: &Resolved) {
     println!("}}");
 }
 
-fn resolve_profile<'a>(
-    resolved: &'a Resolved,
-    profile_name: &str,
-) -> Result<&'a config::Profile> {
+fn resolve_profile<'a>(resolved: &'a Resolved, profile_name: &str) -> Result<&'a config::Profile> {
     resolved.profiles.get(profile_name).with_context(|| {
         let available = resolved
             .profiles
@@ -200,11 +195,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn build(
-        root: &Path,
-        target: Option<&str>,
-        profile: &str,
-    ) -> anyhow::Result<BuildSummary> {
+    fn build(root: &Path, target: Option<&str>, profile: &str) -> anyhow::Result<BuildSummary> {
         cmd_build(
             root,
             target,
@@ -285,16 +276,8 @@ sources = ["lib/**.cpp"]
 includes = ["include"]
 "#,
         );
-        write(
-            root,
-            "include/core.h",
-            "int answer();\n",
-        );
-        write(
-            root,
-            "lib/core.cpp",
-            "int answer() { return 42; }\n",
-        );
+        write(root, "include/core.h", "int answer();\n");
+        write(root, "lib/core.cpp", "int answer() { return 42; }\n");
         write(
             root,
             "src/main.cpp",
@@ -349,7 +332,11 @@ int main() { std::printf("%d\n", answer()); return 0; }
         assert!(root.join("build/debug/libcore.so").is_file());
 
         let output = Command::new(root.join("build/debug/app")).output().unwrap();
-        assert!(output.status.success(), "rpath missing? stderr: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "rpath missing? stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
     }
 
@@ -422,11 +409,7 @@ sources = ["lib/**.cpp"]
 includes = ["include"]
 "#,
         );
-        write(
-            root,
-            "include/shared.h",
-            "#pragma once\n#define VALUE 42\n",
-        );
+        write(root, "include/shared.h", "#pragma once\n#define VALUE 42\n");
         write(
             root,
             "src/main.cpp",
@@ -523,7 +506,11 @@ includes = ["include"]
 "#,
         );
         write(root, "cbuild.toml", manifest);
-        write(root, "include/values.h", "#pragma once\nint value(int i);\n");
+        write(
+            root,
+            "include/values.h",
+            "#pragma once\nint value(int i);\n",
+        );
         let mut main_src = String::from("#include <cstdio>\n#include \"values.h\"\nint main() {");
         for i in 0..8 {
             write(
@@ -536,7 +523,6 @@ includes = ["include"]
         }
         main_src += "return 0; }\n";
         write(root, "src/main.cpp", &main_src);
-
 
         let first = build(root, None, "debug").unwrap();
         // 8 units + 8 fillers + main + archive + link
@@ -587,11 +573,13 @@ sources = ["lib/**.cpp"]
             .find(|e| e["file"] == "src/main.cpp")
             .unwrap();
         assert_eq!(main["arguments"][0].as_str().unwrap(), "/usr/bin/c++");
-        assert!(main["arguments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a.as_str() == Some("-std=c++20")));
+        assert!(
+            main["arguments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == Some("-std=c++20"))
+        );
         let directory = main["directory"].as_str().unwrap();
         assert!(directory.starts_with('/'), "directory must be absolute");
 
@@ -627,7 +615,14 @@ sources = ["plain/**.cpp"]
         write(root, "ok/pass.cpp", "int main() { return 0; }\n");
         write(root, "plain/plain.cpp", "int main() { return 0; }\n");
 
-        let summary = cmd_test(root, "debug", false, 4, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let summary = cmd_test(
+            root,
+            "debug",
+            false,
+            4,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!((summary.passed, summary.failed), (1, 0));
     }
 
@@ -650,7 +645,14 @@ test = true
         );
         write(root, "bad/fail.cpp", "int main() { return 3; }\n");
 
-        let summary = cmd_test(root, "debug", false, 4, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let summary = cmd_test(
+            root,
+            "debug",
+            false,
+            4,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!((summary.passed, summary.failed), (0, 1));
     }
 
@@ -681,6 +683,115 @@ sources = ["src/**.cpp"]
         assert!(root.join("build/release/app").is_file());
         cmd_clean(root, "debug", true).unwrap();
         assert!(!root.join("build").exists());
+    }
+    #[test]
+    fn custom_target_codegen_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["gen1"]
+includes = ["include"]
+
+[target.gen1]
+type = "custom"
+command = ["sh", "tools/gen.sh"]
+inputs = ["tools/gen.sh"]
+outputs = ["gen/gen.cpp", "gen/gen.h"]
+includes = ["gen"]
+"#,
+        );
+        write(
+            root,
+            "tools/gen.sh",
+            "mkdir -p gen\nprintf 'int gen() { return 7; }\\n' > gen/gen.cpp\nprintf '#pragma once\\nint gen();\\n' > gen/gen.h\n",
+        );
+        write(
+            root,
+            "src/main.cpp",
+            "#include <cstdio>\n#include \"gen.h\"\nint main() { std::printf(\"%d\\n\", gen()); return 0; }\n",
+        );
+
+        // first build: generation, two compiles, link
+        let first = build(root, None, "debug").unwrap();
+        assert_eq!(first.rebuilt, 4);
+
+        // second build: nothing to do
+        let second = build(root, None, "debug").unwrap();
+        assert_eq!((second.rebuilt, second.reused), (0, 4));
+
+        let output = Command::new(root.join("build/debug/app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "7");
+
+        // generator script change: regen + recompile generated unit + relink
+        let script = fs::read_to_string(root.join("tools/gen.sh")).unwrap();
+        fs::write(
+            root.join("tools/gen.sh"),
+            script.replace("return 7", "return 11"),
+        )
+        .unwrap();
+        let third = build(root, None, "debug").unwrap();
+        assert_eq!((third.rebuilt, third.reused), (3, 1));
+
+        let output = Command::new(root.join("build/debug/app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "11");
+    }
+
+    #[test]
+    fn custom_target_missing_program_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+
+[target.gen]
+type = "custom"
+command = ["definitely-not-a-real-tool-xyz"]
+outputs = ["out.txt"]
+"#,
+        );
+        let err = build(root, Some("gen"), "debug").unwrap_err().to_string();
+        assert!(
+            err.contains("definitely-not-a-real-tool-xyz"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_target_missing_outputs_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+
+[target.gen]
+type = "custom"
+command = ["touch", "out.txt"]
+outputs = ["out.txt"]
+"#,
+        );
+        build(root, Some("gen"), "debug").unwrap();
+        // delete the output behind cbuild's back: must regenerate
+        fs::remove_file(root.join("out.txt")).unwrap();
+        let summary = build(root, Some("gen"), "debug").unwrap();
+        assert_eq!(summary.rebuilt, 1);
     }
 
 }
@@ -722,7 +833,10 @@ pub fn cmd_test(
     }
     if runnable.is_empty() {
         println!("no test targets (mark targets with `test = true`)");
-        return Ok(TestSummary { passed: 0, failed: 0 });
+        return Ok(TestSummary {
+            passed: 0,
+            failed: 0,
+        });
     }
 
     let mut passed = 0;
@@ -801,7 +915,8 @@ pub fn cmd_compiledb(root: &Path, profile_name: &str) -> Result<()> {
     let out = root.join("compile_commands.json");
     let file = std::fs::File::create(&out)
         .with_context(|| format!("failed to create {}", out.display()))?;
-    serde_json::to_writer_pretty(file, &entries).context("failed to write compile_commands.json")?;
+    serde_json::to_writer_pretty(file, &entries)
+        .context("failed to write compile_commands.json")?;
     println!("Wrote {} ({} entries)", out.display(), entries.len());
     Ok(())
 }

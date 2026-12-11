@@ -110,12 +110,13 @@ impl Toolchain {
     }
 }
 
-fn pick(explicit: Option<String>, fallbacks: impl IntoIterator<Item = &'static str>) -> Option<PathBuf> {
+fn pick(
+    explicit: Option<String>,
+    fallbacks: impl IntoIterator<Item = &'static str>,
+) -> Option<PathBuf> {
     match explicit {
         Some(name) => find_in_path(&name),
-        None => fallbacks
-            .into_iter()
-            .find_map(|name| find_in_path(name)),
+        None => fallbacks.into_iter().find_map(|name| find_in_path(name)),
     }
 }
 

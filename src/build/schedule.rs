@@ -44,7 +44,10 @@ pub fn run_dag(
 ) -> Result<BuildSummary> {
     let n = plan.nodes.len();
     if n == 0 {
-        return Ok(BuildSummary { rebuilt: 0, reused: 0 });
+        return Ok(BuildSummary {
+            rebuilt: 0,
+            reused: 0,
+        });
     }
 
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -62,7 +65,10 @@ pub fn run_dag(
         cv: Condvar::new(),
         remaining: Mutex::new(n),
         fingerprints: Mutex::new(vec![None; n]),
-        counters: Mutex::new(BuildSummary { rebuilt: 0, reused: 0 }),
+        counters: Mutex::new(BuildSummary {
+            rebuilt: 0,
+            reused: 0,
+        }),
         failure: Mutex::new(None),
         indegree: Mutex::new(indegree),
     });
@@ -71,7 +77,8 @@ pub fn run_dag(
         let dependents_ref = &dependents;
         for _ in 0..jobs {
             let shared = &shared;
-            scope.spawn(move || worker(root, plan, state, verbose, cancel, shared, &dependents_ref));
+            scope
+                .spawn(move || worker(root, plan, state, verbose, cancel, shared, &dependents_ref));
         }
 
         // Wait for completion or an early stop.
@@ -154,17 +161,26 @@ fn process(
             .collect()
     };
 
-    let effective = match (&node.source, &entry) {
-        (Some(source), Some(entry)) => graph::fingerprint::compile_input_hash(
-            root,
-            &node.key,
-            source,
-            &entry.dep_files,
-        ),
-        _ => Some(graph::fingerprint::aggregate_input_hash(
-            &node.key,
-            &input_hashes,
-        )),
+    let effective = if !node.output_files.is_empty()
+        && node
+            .output_files
+            .iter()
+            .any(|o| !root.join(o).exists())
+    {
+        // Declared output deleted behind our back: force a rerun.
+        None
+    } else if !node.input_files.is_empty() {
+        graph::fingerprint::files_input_hash(root, &node.key, &node.input_files, &input_hashes)
+    } else {
+        match (&node.source, &entry) {
+            (Some(source), Some(entry)) => {
+                graph::fingerprint::compile_input_hash(root, &node.key, source, &entry.dep_files)
+            }
+            _ => Some(graph::fingerprint::aggregate_input_hash(
+                &node.key,
+                &input_hashes,
+            )),
+        }
     };
 
     if let (Some(effective), Some(entry)) = (&effective, &entry) {
@@ -183,34 +199,49 @@ fn process(
 
     run_node(node, root, verbose)?;
 
-    let hash = match (&node.source, &node.dep_file) {
-        (Some(source), Some(dep_file)) => {
-            let dep_files = crate::scan::parse_depfile(&root.join(dep_file))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>();
-            let hash = graph::fingerprint::compile_input_hash(root, &node.key, source, &dep_files)
-                .expect("source just compiled");
-            state.put(
-                &node.key,
-                &crate::state::Entry {
-                    input_hash: hash.clone(),
-                    dep_files,
-                },
-            )?;
-            hash
-        }
-        _ => {
-            let hash = graph::fingerprint::aggregate_input_hash(&node.key, &input_hashes);
-            state.put(
-                &node.key,
-                &crate::state::Entry {
-                    input_hash: hash.clone(),
-                    dep_files: Vec::new(),
-                },
-            )?;
-            hash
+    let hash = if !node.input_files.is_empty() {
+        let hash =
+            graph::fingerprint::files_input_hash(root, &node.key, &node.input_files, &input_hashes)
+                .expect("inputs just hashed before running");
+        state.put(
+            &node.key,
+            &crate::state::Entry {
+                input_hash: hash.clone(),
+                dep_files: Vec::new(),
+            },
+        )?;
+        hash
+    } else {
+        match (&node.source, &node.dep_file) {
+            (Some(source), Some(dep_file)) => {
+                let dep_files = crate::scan::parse_depfile(&root.join(dep_file))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>();
+                let hash =
+                    graph::fingerprint::compile_input_hash(root, &node.key, source, &dep_files)
+                        .expect("source just compiled");
+                state.put(
+                    &node.key,
+                    &crate::state::Entry {
+                        input_hash: hash.clone(),
+                        dep_files,
+                    },
+                )?;
+                hash
+            }
+            _ => {
+                let hash = graph::fingerprint::aggregate_input_hash(&node.key, &input_hashes);
+                state.put(
+                    &node.key,
+                    &crate::state::Entry {
+                        input_hash: hash.clone(),
+                        dep_files: Vec::new(),
+                    },
+                )?;
+                hash
+            }
         }
     };
     shared.fingerprints.lock().unwrap()[idx] = Some(hash);

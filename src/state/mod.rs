@@ -35,8 +35,8 @@ impl State {
         let Some(data) = table.get(key)? else {
             return Ok(None);
         };
-        let entry = serde_json::from_slice(data.value())
-            .context("corrupt entry in state database")?;
+        let entry =
+            serde_json::from_slice(data.value()).context("corrupt entry in state database")?;
         Ok(Some(entry))
     }
 

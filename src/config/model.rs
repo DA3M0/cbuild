@@ -201,5 +201,9 @@ pub struct CustomTarget {
     pub outputs: Vec<String>,
     #[serde(default)]
     pub deps: Vec<String>,
+    /// Public include dirs for generated headers, propagated to dependents.
+    #[serde(default)]
+    pub includes: Vec<String>,
+    #[serde(default)]
+    pub defines: Vec<String>,
 }
-

@@ -112,8 +112,7 @@ fn cmd_init() -> Result<()> {
         .with_context(|| format!("failed to write {}", manifest.display()))?;
 
     fs::create_dir_all("src").context("failed to create src/")?;
-    fs::write(Path::new("src/main.cpp"), INITIAL_MAIN)
-        .context("failed to write src/main.cpp")?;
+    fs::write(Path::new("src/main.cpp"), INITIAL_MAIN).context("failed to write src/main.cpp")?;
 
     println!("created new cbuild project `{name}`");
     println!("next steps:");
@@ -129,7 +128,13 @@ fn cmd_init() -> Result<()> {
             .to_owned();
         let name: String = name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         if name.is_empty() || name.chars().all(|c| c == '_') {
             return Ok("app".to_owned());

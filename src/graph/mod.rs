@@ -34,6 +34,10 @@ pub struct Node {
     pub source: Option<PathBuf>,
     /// Where the compiler writes discovered header dependencies.
     pub dep_file: Option<PathBuf>,
+    /// Declared input files (custom command nodes).
+    pub input_files: Vec<PathBuf>,
+    /// Declared output files (custom command nodes), checked for existence.
+    pub output_files: Vec<PathBuf>,
 }
 
 pub fn plan(
@@ -50,23 +54,23 @@ pub fn plan(
     let mut visited = BTreeSet::new();
     postorder(target_name, config, &mut order, &mut visited)?;
 
-    for name in &order {
-        if matches!(config.target[name], TargetDef::Custom(_)) {
-            bail!("custom target `{name}` is not supported yet (Step 8)");
-        }
-    }
-
-    // Includes/defines inherited from dependencies (public propagation).
+    // Includes/defines inherited from dependencies (public propagation);
+    // custom targets contribute their declared includes/defines like
+    // compile targets do.
     let mut inherited: BTreeMap<&str, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for name in &order {
         let def = &config.target[name];
         let mut includes = Vec::new();
         let mut defines = Vec::new();
+        if let Some(compile) = def.compile() {
+            includes.extend(compile.includes.iter().cloned());
+            defines.extend(compile.defines.iter().cloned());
+        }
+        if let Some(custom) = def.custom() {
+            includes.extend(custom.includes.iter().cloned());
+            defines.extend(custom.defines.iter().cloned());
+        }
         for dep in def.deps() {
-            if let Some(dep_compile) = config.target[dep.as_str()].compile() {
-                includes.extend(dep_compile.includes.iter().cloned());
-                defines.extend(dep_compile.defines.iter().cloned());
-            }
             let (dep_includes, dep_defines) = &inherited[dep.as_str()];
             includes.extend(dep_includes.iter().cloned());
             defines.extend(dep_defines.iter().cloned());
@@ -91,28 +95,96 @@ pub fn plan(
     let mut final_node: BTreeMap<&str, usize> = BTreeMap::new();
     let mut dirs = vec![build_dir.clone()];
 
+    // Final nodes of custom targets and their declared outputs, for
+    // dependents to consume.
+    let mut custom_nodes: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut custom_outputs: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
+
     for name in &order {
         let def = &config.target[name];
 
+        if let TargetDef::Custom(c) = def {
+            let program = crate::util::find_in_path(&c.command[0]).with_context(|| {
+                format!("target `{name}`: program `{}` not found", c.command[0])
+            })?;
+            let args: Vec<String> = c.command[1..].to_vec();
+            let deps: Vec<usize> = def
+                .deps()
+                .iter()
+                .filter_map(|dep| final_node.get(dep.as_str()).copied())
+                .collect();
+            let label = format!(
+                "GEN {}",
+                c.outputs.first().map(String::as_str).unwrap_or(name)
+            );
+            nodes.push(Node {
+                label,
+                key: fingerprint::key_for(&program, &args),
+                program,
+                args,
+                deps,
+                output: None,
+                source: None,
+                dep_file: None,
+                input_files: c.inputs.iter().map(PathBuf::from).collect(),
+                output_files: c.outputs.iter().map(PathBuf::from).collect(),
+            });
+            custom_nodes.insert(name.as_str(), nodes.len() - 1);
+            final_node.insert(name.as_str(), nodes.len() - 1);
+            custom_outputs.insert(name.as_str(), c.outputs.iter().map(PathBuf::from).collect());
+            continue;
+        }
+
         let (sources, warnings, own_includes, own_defines) = match def {
             TargetDef::Executable(t) | TargetDef::Static(t) | TargetDef::Shared(t) => {
-                let sources = expand_sources(root, &t.sources).with_context(|| {
-                    format!("target `{name}`: failed to expand sources")
-                })?;
+                let sources = expand_sources(root, &t.sources)
+                    .with_context(|| format!("target `{name}`: failed to expand sources"))?;
                 (Some(sources), t.warnings, &t.includes, &t.defines)
             }
-            TargetDef::Interface(_) => (None, config::WarningLevel::Basic, &Vec::new(), &Vec::new()),
-            TargetDef::Custom(_) => unreachable!("rejected above"),
+            TargetDef::Interface(_) => {
+                (None, config::WarningLevel::Basic, &Vec::new(), &Vec::new())
+            }
+            TargetDef::Custom(_) => unreachable!("handled above"),
         };
 
         let mut compile_nodes = Vec::new();
         if let Some(sources) = sources {
-            if sources.is_empty() {
+            // Outputs of directly-depended custom targets: source files
+            // become extra compile units, and nothing here may re-glob them.
+            let generated: Vec<PathBuf> = def
+                .deps()
+                .iter()
+                .filter_map(|dep| custom_outputs.get(dep.as_str()))
+                .flatten()
+                .filter(|o| {
+                    matches!(
+                        o.extension().and_then(|e| e.to_str()),
+                        Some("c") | Some("cpp") | Some("cc") | Some("cxx")
+                    )
+                })
+                .cloned()
+                .collect();
+            let mut gen_units = generated.clone();
+            gen_units.sort();
+            let mut sources = sources;
+            sources.retain(|s| !generated.contains(s));
+
+            let combined: Vec<PathBuf> = sources
+                .into_iter()
+                .chain(gen_units.iter().cloned())
+                .collect();
+            if combined.is_empty() {
                 bail!("target `{name}` matched no source files");
             }
             let is_shared = matches!(def, TargetDef::Shared(_));
             let obj_dir = build_dir.join("obj").join(name);
             dirs.push(obj_dir.clone());
+            // Compile units must run after generation nodes of direct deps.
+            let gen_deps: Vec<usize> = def
+                .deps()
+                .iter()
+                .filter_map(|dep| custom_nodes.get(dep.as_str()).copied())
+                .collect();
 
             let mut flags = profile.flags.clone();
             if is_shared {
@@ -120,7 +192,7 @@ pub fn plan(
             }
             let (dep_includes, dep_defines) = &inherited[name.as_str()];
 
-            for source in &sources {
+            for source in &combined {
                 let obj = obj_dir.join(source).with_extension("o");
                 let dep_out = obj.with_extension("d");
                 let is_c = source.extension().is_some_and(|ext| ext == "c");
@@ -148,18 +220,16 @@ pub fn plan(
                     &obj.with_extension("d"),
                 );
                 nodes.push(Node {
-                    label: format!(
-                        "{} {}",
-                        if is_c { "CC" } else { "CXX" },
-                        source.display()
-                    ),
+                    label: format!("{} {}", if is_c { "CC" } else { "CXX" }, source.display()),
                     key: fingerprint::key_for(&program, &args),
                     program,
                     args,
-                    deps: Vec::new(),
+                    deps: gen_deps.clone(),
                     output: Some(obj),
                     source: Some(source.clone()),
                     dep_file: Some(dep_out),
+                    input_files: Vec::new(),
+                    output_files: Vec::new(),
                 });
                 compile_nodes.push(nodes.len() - 1);
             }
@@ -174,8 +244,10 @@ pub fn plan(
         match def {
             TargetDef::Executable(_) => {
                 let output = build_dir.join(name);
-                let mut args: Vec<String> =
-                    compile_nodes.iter().map(|&i| node_output(&nodes[i])).collect();
+                let mut args: Vec<String> = compile_nodes
+                    .iter()
+                    .map(|&i| node_output(&nodes[i]))
+                    .collect();
                 args.extend(profile.link_flags.iter().cloned());
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
                 args.extend(links.iter().cloned());
@@ -195,6 +267,8 @@ pub fn plan(
                     output: Some(output),
                     source: None,
                     dep_file: None,
+                    input_files: Vec::new(),
+                    output_files: Vec::new(),
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
@@ -211,6 +285,8 @@ pub fn plan(
                     output: Some(output),
                     source: None,
                     dep_file: None,
+                    input_files: Vec::new(),
+                    output_files: Vec::new(),
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
@@ -220,8 +296,10 @@ pub fn plan(
                     None => (format!("lib{name}.so"), format!("lib{name}.so")),
                 };
                 let output = build_dir.join(&filename);
-                let mut args: Vec<String> =
-                    compile_nodes.iter().map(|&i| node_output(&nodes[i])).collect();
+                let mut args: Vec<String> = compile_nodes
+                    .iter()
+                    .map(|&i| node_output(&nodes[i]))
+                    .collect();
                 args.push("-shared".to_owned());
                 args.push(format!("-Wl,-soname,{soname}"));
                 args.extend(profile.link_flags.iter().cloned());
@@ -243,6 +321,8 @@ pub fn plan(
                     output: Some(output),
                     source: None,
                     dep_file: None,
+                    input_files: Vec::new(),
+                    output_files: Vec::new(),
                 });
                 let link_idx = nodes.len() - 1;
 
@@ -251,11 +331,7 @@ pub fn plan(
                     let symlink = build_dir.join(format!("lib{name}.so"));
                     let ln = crate::util::find_in_path("ln")
                         .context("`ln` not found (required for abi-versioned shared libraries)")?;
-                    let args = vec![
-                        "-sf".to_owned(),
-                        filename,
-                        symlink.display().to_string(),
-                    ];
+                    let args = vec!["-sf".to_owned(), filename, symlink.display().to_string()];
                     nodes.push(Node {
                         label: format!("LN {}", symlink.display()),
                         key: fingerprint::key_for(&ln, &args),
@@ -265,6 +341,8 @@ pub fn plan(
                         output: Some(symlink),
                         source: None,
                         dep_file: None,
+                        input_files: Vec::new(),
+                        output_files: Vec::new(),
                     });
                     final_node.insert(name.as_str(), nodes.len() - 1);
                 } else {
@@ -281,6 +359,12 @@ pub fn plan(
     let output = match &config.target[target_name] {
         TargetDef::Executable(_) => build_dir.join(target_name),
         TargetDef::Static(_) => build_dir.join(format!("lib{target_name}.a")),
+        TargetDef::Custom(c) => build_dir.join(
+            c.outputs
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(target_name)),
+        ),
         TargetDef::Shared(t) => match &t.abi_version {
             Some(abi) => build_dir.join(format!("lib{target_name}.so.{abi}")),
             None => build_dir.join(format!("lib{target_name}.so")),
@@ -321,9 +405,12 @@ fn closure_link_inputs(
             TargetDef::Static(_) => {
                 inputs.push(build_dir.join(format!("lib{name}.a")).display().to_string())
             }
-            TargetDef::Shared(_) => {
-                inputs.push(build_dir.join(format!("lib{name}.so")).display().to_string())
-            }
+            TargetDef::Shared(_) => inputs.push(
+                build_dir
+                    .join(format!("lib{name}.so"))
+                    .display()
+                    .to_string(),
+            ),
             _ => {}
         }
     }
@@ -352,7 +439,10 @@ fn postorder(
 
 fn dedup(values: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
-    values.into_iter().filter(|v| seen.insert(v.clone())).collect()
+    values
+        .into_iter()
+        .filter(|v| seen.insert(v.clone()))
+        .collect()
 }
 
 /// Expand source patterns (relative to `root`) into a sorted, deduplicated
@@ -479,7 +569,11 @@ defines = ["BASE=1"]
         let profile = resolved.profiles["debug"].clone();
         let plan = plan(&resolved, dir.path(), "debug", &profile, &tc, "app").unwrap();
         let link = plan.nodes.last().unwrap();
-        assert!(link.args.contains(&"-lm".to_owned()), "args: {:?}", link.args);
+        assert!(
+            link.args.contains(&"-lm".to_owned()),
+            "args: {:?}",
+            link.args
+        );
         assert!(
             link.args.iter().any(|a| a.ends_with("libcore.a")),
             "args: {:?}",
@@ -591,11 +685,7 @@ sources = ["lib/**.cpp"]
         let profile = resolved.profiles["debug"].clone();
         let plan = plan(&resolved, dir.path(), "debug", &profile, &tc, "app").unwrap();
 
-        let so = plan
-            .nodes
-            .iter()
-            .find(|n| n.label.contains("SO "))
-            .unwrap();
+        let so = plan.nodes.iter().find(|n| n.label.contains("SO ")).unwrap();
         assert!(
             so.args.contains(&"-Wl,-soname,libcore.so.2".to_owned()),
             "args: {:?}",
@@ -632,6 +722,72 @@ abi-version = "1"
 sources = ["lib.cpp"]
 "#;
         let err = crate::config::parse(text).unwrap_err().to_string();
-        assert!(err.contains("`abi-version` is only valid on `shared`"), "got: {err}");
+        assert!(
+            err.contains("`abi-version` is only valid on `shared`"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_target_feeds_generated_units_to_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["gen1"]
+
+[target.gen1]
+type = "custom"
+command = ["true"]
+inputs = ["tpl.txt"]
+outputs = ["gen/out.cpp", "gen/out.h"]
+includes = ["gen"]
+"#,
+        );
+        write(root, "src/main.cpp", "");
+        write(root, "tpl.txt", "");
+
+        let resolved = config::load(root).unwrap();
+        let tc = Toolchain::detect(&resolved.config.toolchain).unwrap();
+        let profile = resolved.profiles["debug"].clone();
+        let plan = plan(&resolved, dir.path(), "debug", &profile, &tc, "app").unwrap();
+
+        let pos = |needle: &str| {
+            plan.nodes
+                .iter()
+                .position(|n| n.label.contains(needle))
+                .unwrap_or_else(|| panic!("no node containing `{needle}`"))
+        };
+        let gen_idx = pos("GEN");
+        // generated .cpp becomes an extra compile unit of the dependent
+        let gen_unit = pos("CXX gen/out.cpp");
+        assert!(gen_idx < gen_unit, "generation must precede compilation");
+        // gen node's key hashes the command
+        let gen_node = &plan.nodes[gen_idx];
+        assert_eq!(gen_node.input_files, [PathBuf::from("tpl.txt")]);
+        assert_eq!(gen_node.output_files.len(), 2);
+
+        // app's compile units include -Igen from the custom target's includes
+        let app_compile = &plan.nodes[plan
+            .nodes
+            .iter()
+            .position(|n| n.label.contains("src/main.cpp"))
+            .unwrap()];
+        assert!(
+            app_compile.args.contains(&"-Igen".to_owned()),
+            "args: {:?}",
+            app_compile.args
+        );
+        // compile units depend on the generation node
+        assert!(app_compile.deps.contains(&gen_idx));
     }
 }

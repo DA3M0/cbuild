@@ -41,7 +41,10 @@ mod tests {
         let deps = parse_depfile_text("obj/main.o: src/main.cpp include/foo.h\n");
         assert_eq!(
             deps,
-            [PathBuf::from("src/main.cpp"), PathBuf::from("include/foo.h")]
+            [
+                PathBuf::from("src/main.cpp"),
+                PathBuf::from("include/foo.h")
+            ]
         );
     }
 

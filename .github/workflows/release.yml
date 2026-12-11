@@ -37,13 +37,16 @@ jobs:
       - name: Package
         id: package
         run: |
+          set -euxo pipefail
           version="${GITHUB_REF_NAME#v}"
           pkg="cbuild-${version}-${{ matrix.target }}"
-          dir="${{ runner.temp }}/${pkg}"
+          dir="${RUNNER_TEMP}/${pkg}"
           mkdir -p "${dir}"
+          ls -la "target/${{ matrix.target }}/release/cbuild"
           cp "target/${{ matrix.target }}/release/cbuild" "${dir}/"
           cp LICENSE "${dir}/"
-          tar -czf "${pkg}.tar.gz" -C "${runner.temp}" "${pkg}"
+          tar -czf "${pkg}.tar.gz" -C "${RUNNER_TEMP}" "${pkg}"
+          ls -la "${pkg}.tar.gz"
           echo "archive=${pkg}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Upload to GitHub Release

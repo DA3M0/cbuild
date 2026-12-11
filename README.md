@@ -1,10 +1,10 @@
 # cbuild
 
-一个用 Rust 编写的、**声明式、无包管理器、单二进制**的 C/C++ 构建系统，面向 Linux。
+**一个声明式、无包管理器、单二进制的 C/C++ 构建系统。**
 
-不生成 Ninja/Makefile，不嵌脚本语言，不做依赖下载——只把 `cbuild.toml` 变成一张完全解析的依赖图，然后正确、并行、增量地执行它。
+用 Rust 编写，面向 Linux。`cbuild.toml` 进，产物出——中间不生成 Ninja/Makefile，不嵌脚本语言，不联网下载任何东西。
 
-```
+```console
 $ cbuild new myapp && cd myapp && cbuild build
   CXX src/main.cpp
   LINK ./build/debug/app
@@ -13,114 +13,136 @@ $ ./build/debug/app
 hello from cbuild
 ```
 
-## 特性
+## 为什么是 cbuild
 
-- **纯声明式 TOML**：无脚本、无 eval，配置可参与指纹计算；未知字段直接报错
-- **内容哈希增量**：指纹 = 命令 + 源内容 + 递归头依赖内容（编译器 `-MMD` 自报）+ 编译器版本。`touch` 不触发重编，改一行精确重编受影响单元
-- **并行调度**：DAG 就绪队列 + 工作线程池，`-j` 控制；产物先写临时文件成功后 rename，强杀不留半成品；Ctrl-C 一次优雅收尾、两次立即退出
-- **五种 target**：`executable` / `static` / `shared` / `interface` / `custom`（代码生成命令进依赖图）
-- **shared 库细节**：自动 soname、`abi-version` 产出 `lib<name>.so.<N>` + 开发符号链接、`$ORIGIN` 相对 rpath
-- **glob 排除**：`"src/**.cc", "!src/fmt.cc"` 语法，真实项目必备
-- **按节点缓冲输出**：并行编译器的输出原子输出，不交错
-- **工具链**：自动探测 gcc/clang（`$CC`/`$CXX` → `[toolchain]` → 回退链）；编译器原位升级自动全量重编
+CMake 太重，Makefile 太原始，Bazel 对小团队是灾难。cbuild 的答案是做减法：
+
+- **一个 TOML 文件就是全部**。没有脚本语言、没有宏、没有 `find_package`。图是确定性的，所以增量构建可以基于内容哈希而不是文件时间戳。
+- **不管理依赖**。你的依赖要么在仓库里（嵌套 target、vendored 源码），要么在系统里（`-lpthread`），要么由你自己的代码生成命令产出。cbuild 不碰网络。
+- **单二进制，零配置文化**。CI、同事、新机器——拷一个 2 MB 的静态可执行文件就能构建一切。
+
+### 与常见工具的关系
+
+| | cbuild | CMake | Make | Bazel |
+|---|---|---|---|---|
+| 配置 | TOML | 自有 DSL | Makefile | Starlark |
+| 依赖模型 | 仓库内 + 系统库 | FetchContent 乱象 | 手写 | 远程仓库 |
+| 增量依据 | 内容哈希 | 生成器各异 | mtime | 内容哈希 |
+| 产物 | 直接构建 | 生成中间脚本 | 直接构建 | 直接构建 |
+| 上手 | 5 分钟 | 数小时 | 数天 | 数天 |
 
 ## 安装
 
+从 [Releases](https://github.com/DA3M0/cbuild/releases) 下载（推荐，musl 版全静态、任何发行版可跑）：
+
+```sh
+tar xzf cbuild-*-x86_64-unknown-linux-musl.tar.gz
+sudo install cbuild-*/cbuild /usr/local/bin/
+```
+
+或从源码构建（需要 Rust 1.85+，约 1 分钟）：
+
 ```sh
 git clone https://github.com/DA3M0/cbuild && cd cbuild
-cargo build --release        # 产物: target/release/cbuild
+cargo build --release
 ```
 
-或从 [Releases](https://github.com/DA3M0/cbuild/releases) 下载预编译包（gnu / musl 静态）。
+## 命令
 
-## 快速上手
+| 命令 | 作用 |
+|---|---|
+| `cbuild new <name>` / `init` | 脚手架新项目 / 初始化当前目录 |
+| `cbuild build [target] [-p prof] [-j N] [-v]` | 增量构建 |
+| `cbuild run [target] -- args` | 构建并运行，参数透传 |
+| `cbuild test [pattern]` | 构建并运行所有 `test = true` 的目标 |
+| `cbuild compiledb [-p prof]` | 生成 `compile_commands.json`（clangd 即插即用） |
+| `cbuild graph [--dot]` | 依赖图（树形 / Graphviz DOT） |
+| `cbuild clean [-p prof] [--all]` | 清理产物 |
 
-```sh
-cbuild new myapp     # 创建目录并脚手架；cbuild init 则在当前目录初始化
-cbuild build         # 增量构建 default-target
-cbuild run -- --arg  # 构建并运行，参数透传
-cbuild test          # 构建并运行所有 test = true 的 executable
-cbuild compiledb     # 生成 compile_commands.json（clangd 即插即用）
-cbuild graph --dot   # 依赖图（文本树或 Graphviz DOT）
-cbuild clean [--all]
-```
-
-所有构建类命令支持 `-p <profile>`（默认 debug）和 `-j <N>`（默认 CPU 核数）。
-
-## 配置概览
+## 配置
 
 ```toml
 [project]
 name = "myapp"
 default-target = "app"
 
-[profile.debug]
-cxx-standard = "c++20"
-flags = ["-O0", "-g"]
-
-[profile.release]          # 内置 debug/release，同名叠加；release 自带 -DNDEBUG
+[profile.release]              # 内置 debug/release，同名叠加
 flags = ["-O3", "-flto"]
-link-flags = ["-flto"]
+link-flags = ["-flto"]         # release 自动带 -DNDEBUG
 
 [target.app]
-type = "executable"
-sources = ["src/**.cpp", "!src/legacy/**"]
-includes = ["include"]          # 公开传递给依赖方
+type = "executable"            # executable / static / shared / interface / custom
+sources = ["src/**.cpp", "!src/legacy/**"]   # glob + ! 排除
+includes = ["include"]         # 公开传递给依赖方
 defines = ["APP_VERSION=\"1.0\""]
-links = ["m", "pthread"]        # -l 链接，沿闭包汇入最终链接行
-warnings = "extra"              # none / basic / extra / strict
-test = true                     # cbuild test 跑它
+links = ["m", "pthread"]       # -l 链接，沿闭包汇入最终链接行
+warnings = "extra"             # none / basic / extra / strict
 
 [target.core]
 type = "shared"
-abi-version = "3"               # libcore.so.3 + libcore.so 符号链接
+abi-version = "3"              # libcore.so.3 + libcore.so 符号链接 + 自动 soname
 sources = ["core/**.cpp"]
-deps = ["util"]
 
-[target.codegen]                # 代码生成进依赖图
+[target.codegen]               # 代码生成命令进依赖图
 type = "custom"
 command = ["sh", "tools/gen.sh"]
-inputs = ["tools/gen.sh"]
-outputs = ["gen/gen.cpp", "gen/gen.h"]
-includes = ["gen"]              # 生成的 .cpp 自动成为依赖方的编译单元
+inputs = ["tools/gen.sh"]      # 指纹覆盖 inputs 内容
+outputs = ["gen/gen.cpp", "gen/gen.h"]  # .cpp 自动成为依赖方的编译单元
+includes = ["gen"]
+
+[target.core-tests]
+type = "executable"
+sources = ["tests/**.cpp"]
+deps = ["core"]
+test = true
 ```
 
-传递语义：`includes`/`defines` 沿依赖链传递；`links` 从整个闭包收集；归档/链接输入按逆拓扑序排列保证符号解析。
+语义速查：
+
+- **传递**：`includes`/`defines` 沿依赖链传递；`links` 从整个闭包收集；`.a`/`.so` 按逆拓扑序进链接行
+- **shared**：自动 soname 与 `$ORIGIN` rpath，产物挪目录仍可运行
+- **custom**：`GEN` 节点，指纹 = 命令 + `inputs` 内容 + 上游指纹；`outputs` 被删会强制重跑
+- **增量**：指纹 = 命令 + 源内容 + 递归头依赖（编译器 `-MMD` 自报）+ 编译器版本。`touch` 不触发重编，改一行精确重编受影响单元
 
 ## 真实项目验证
 
-| 项目 | 规模 | 结果 |
+| 项目 | 规模 | 验证内容 |
 |---|---|---|
-| [fmt](https://github.com/fmtlib/fmt) | 模板极重 | 构建运行全通过 |
-| [spdlog](https://github.com/gabime/spdlog) | 10 TU + bundled fmt | 精确增量（单文件改动只重编 3 节点） |
-| [llama.cpp](https://github.com/ggml-org/llama.cpp) | **325 节点**，C/C++ 混编 + OpenMP | 构建成功，真实推理可运行（见 [examples/llama.cpp](examples/llama.cpp)） |
+| [fmt](https://github.com/fmtlib/fmt) | 模板极重 | 构建、运行、增量矩阵 |
+| [spdlog](https://github.com/gabime/spdlog) | 10 TU + bundled fmt | 精确增量：单文件改动只重编 3/10 节点 |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | **325 节点**，C/C++ 混编 + OpenMP | 构建成功，`llama-bench` 真实推理（pp64 854 t/s） |
 
-llama.cpp 的测试揪出并修复了一个 obj 命名碰撞 bug（同目录 `x.c`/`x.cpp`）——这类问题只有真实项目才暴露得出来。
+llama.cpp 是用 [examples/llama.cpp](examples/llama.cpp) 里约 90 行配置完成的，这次实测还揪出并修复了一个 obj 命名碰撞 bug（同目录 `x.c`/`x.cpp`）。
 
-## 设计决策
+## 工作原理
 
-- **无包管理器，不适配外部**：依赖只有仓内 target、系统 `-l` 链接、代码生成命令。不做 pkg-config、不 vendoring、不碰网络
-- **不生成 Ninja/Makefile**：自研调度才能做到内容哈希增量和跨项目一致行为；IDE 支持走 `compile_commands.json` 一条通道
-- **不做 Windows**（暂定）：gcc/clang on Linux 之外的工具链不在当前范围
+```
+cbuild.toml ──► config（解析 + 校验 + profile 合并）
+            ──► graph（目标闭包展开为拓扑序 DAG，逐节点装配完整命令）
+            ──► schedule（并行调度：就绪队列 + 指纹跳过 + 临时文件安装）
+            ──► executor（进程执行，输出按节点原子缓冲）
+```
 
-### 明确不做的
+- **指纹驱动**：每个节点 blake3 哈希其完整输入，命中即跳过，状态存于 `build/<profile>/.cbuild/state`
+- **安全产物**：所有产物先写 `*.cbuild-tmp`，命令成功后 rename——构建被强杀也不会留下"指纹说新鲜、内容是半成品"的产物
+- **干净取消**：第一次 Ctrl-C 停止派发并等在跑的编译完成，第二次立即退出
 
-包管理器 / 中心 registry / 任何隐式网络访问；脚本语言配置；Windows 工具链。
+## 设计边界
 
-## 已知边界
+**做的**：Linux、gcc/clang、仓库内依赖、系统 `-l` 链接、代码生成、并行、增量、缓存友好的指纹设计。
 
-- 生成文件需自行准备（参考 [examples/llama.cpp](examples/llama.cpp) 用 `custom` target 或手工生成；生成文件不要放 `build/` 内）
-- 无跨编译（`--target`/sysroot）、无 `install`、无编译缓存——指纹设计已兼容，等有真实需求
-- 同一构建目录的并发构建受 redb 文件锁保护（一进程一目录）
+**明确不做的**：包管理器与任何隐式网络访问；脚本语言配置；Windows/MSVC（暂定）；生成 Ninja/Makefile。
+
+**当前限制**：无跨编译（`--target`/sysroot）、无 `install` 规则、无编译缓存（指纹已兼容）、生成文件需自行准备（见 [examples](examples/)）。
 
 ## 开发
 
 ```sh
-cargo test        # 45 个单元/集成测试，含真实编译器端到端与增量场景
+cargo test        # 45 个测试，含真实编译器端到端与全部增量场景
 cargo clippy      # 零告警基线
 ```
 
-模块结构：`config`（解析校验）→ `graph`（DAG 计划 + 指纹）→ `build`（驱动 + 并行调度）→ `executor`（进程执行）→ `scan`/`state`/`toolchain`/`util`。
+推 `v*` tag 自动触发 [Release workflow](.github/workflows/release.yml)：测试 → gnu/musl 双目标构建 → 发布产物。
 
 ## License
 

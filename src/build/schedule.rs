@@ -161,13 +161,15 @@ fn process(
             .collect()
     };
 
-    let effective = if !node.output_files.is_empty()
-        && node
-            .output_files
-            .iter()
-            .any(|o| !root.join(o).exists())
-    {
-        // Declared output deleted behind our back: force a rerun.
+    let artifact_missing = node
+        .output
+        .as_ref()
+        .map(|o| !root.join(o).exists())
+        .unwrap_or(false)
+        || (!node.output_files.is_empty()
+            && node.output_files.iter().any(|o| !root.join(o).exists()));
+    let effective = if artifact_missing {
+        // Artifact deleted behind our back: force a rerun.
         None
     } else if !node.input_files.is_empty() {
         graph::fingerprint::files_input_hash(root, &node.key, &node.input_files, &input_hashes)

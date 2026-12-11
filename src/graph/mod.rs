@@ -119,7 +119,7 @@ pub fn plan(
             );
             nodes.push(Node {
                 label,
-                key: fingerprint::key_for(&program, &args),
+                key: fingerprint::key_for(&program, &args, ""),
                 program,
                 args,
                 deps,
@@ -221,7 +221,7 @@ pub fn plan(
                 );
                 nodes.push(Node {
                     label: format!("{} {}", if is_c { "CC" } else { "CXX" }, source.display()),
-                    key: fingerprint::key_for(&program, &args),
+                    key: fingerprint::key_for(&program, &args, &tc.version),
                     program,
                     args,
                     deps: gen_deps.clone(),
@@ -260,7 +260,7 @@ pub fn plan(
                 deps.extend(dep_final);
                 nodes.push(Node {
                     label: format!("LINK {}", output.display()),
-                    key: fingerprint::key_for(&tc.cxx, &args),
+                    key: fingerprint::key_for(&tc.cxx, &args, &tc.version),
                     program: tc.cxx.clone(),
                     args,
                     deps,
@@ -278,7 +278,7 @@ pub fn plan(
                 args.extend(compile_nodes.iter().map(|&i| node_output(&nodes[i])));
                 nodes.push(Node {
                     label: format!("AR {}", output.display()),
-                    key: fingerprint::key_for(&tc.ar, &args),
+                    key: fingerprint::key_for(&tc.ar, &args, &tc.version),
                     program: tc.ar.clone(),
                     args,
                     deps: compile_nodes,
@@ -314,7 +314,7 @@ pub fn plan(
                 deps.extend(dep_final);
                 nodes.push(Node {
                     label: format!("SO {}", output.display()),
-                    key: fingerprint::key_for(&tc.cxx, &args),
+                    key: fingerprint::key_for(&tc.cxx, &args, &tc.version),
                     program: tc.cxx.clone(),
                     args,
                     deps,
@@ -334,7 +334,7 @@ pub fn plan(
                     let args = vec!["-sf".to_owned(), filename, symlink.display().to_string()];
                     nodes.push(Node {
                         label: format!("LN {}", symlink.display()),
-                        key: fingerprint::key_for(&ln, &args),
+                        key: fingerprint::key_for(&ln, &args, ""),
                         program: ln,
                         args,
                         deps: vec![link_idx],

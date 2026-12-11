@@ -794,6 +794,44 @@ outputs = ["out.txt"]
         assert_eq!(summary.rebuilt, 1);
     }
 
+    #[test]
+    fn deleted_artifact_forces_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+"#,
+        );
+        write(root, "src/main.cpp", "int main() { return 0; }\n");
+        build(root, None, "debug").unwrap();
+
+        // delete the object behind cbuild's back
+        let obj = root.join("build/debug/obj/app/src/main.o");
+        assert!(obj.is_file());
+        fs::remove_file(&obj).unwrap();
+        let summary = build(root, None, "debug").unwrap();
+        // the obj reruns; the link may legitimately stay if the binary is
+        // still present and its input fingerprints are unchanged
+        assert!(summary.rebuilt >= 1, "obj must rerun: {summary:?}");
+        assert!(obj.is_file(), "obj must be restored");
+        assert!(root.join("build/debug/app").is_file());
+
+        // delete only the binary
+        fs::remove_file(root.join("build/debug/app")).unwrap();
+        let summary = build(root, None, "debug").unwrap();
+        assert_eq!((summary.rebuilt, summary.reused), (1, 1));
+        assert!(root.join("build/debug/app").is_file());
+    }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

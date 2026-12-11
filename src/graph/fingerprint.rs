@@ -1,14 +1,18 @@
 use std::path::{Path, PathBuf};
 
-/// Stable identity of a node: hash of program + full argument list.
-/// Any flag change produces a new key and therefore a rebuild.
-pub fn key_for(program: &Path, args: &[String]) -> String {
+/// Stable identity of a node: hash of program + full argument list, salted
+/// with the toolchain version so an in-place compiler upgrade invalidates
+/// every node it drives. Any flag change produces a new key and therefore
+/// a rebuild.
+pub fn key_for(program: &Path, args: &[String], salt: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(program.to_string_lossy().as_bytes());
     for arg in args {
         hasher.update(b"\0");
         hasher.update(arg.as_bytes());
     }
+    hasher.update(b"\0");
+    hasher.update(salt.as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
@@ -68,4 +72,26 @@ pub fn files_input_hash(
         hash_file(&mut hasher, &base.join(file))?;
     }
     Some(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolchain_salt_changes_keys() {
+        let program = Path::new("/usr/bin/c++");
+        let args = vec!["-c".to_owned(), "a.cpp".to_owned()];
+        assert_ne!(
+            key_for(program, &args, "16.2.1"),
+            key_for(program, &args, "16.3.0"),
+            "compiler upgrade must produce new keys"
+        );
+        assert_eq!(key_for(program, &args, "x"), key_for(program, &args, "x"));
+        // custom nodes are unsalted
+        assert_eq!(
+            key_for(program, &args, ""),
+            key_for(program, &args, "")
+        );
+    }
 }

@@ -20,8 +20,8 @@ pub struct Toolchain {
     /// Used to pick MSVC-specific flag handling (Step 9); GNU/Clang today.
     #[allow(dead_code)]
     pub family: Family,
-    /// Captured for build fingerprints once toolchain changes force rebuilds.
-    #[allow(dead_code)]
+    /// Salted into every toolchain-driven node key, so an in-place compiler
+    /// upgrade invalidates the whole build.
     pub version: String,
 }
 

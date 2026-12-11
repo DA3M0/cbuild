@@ -818,7 +818,7 @@ sources = ["src/**.cpp"]
         build(root, None, "debug").unwrap();
 
         // delete the object behind cbuild's back
-        let obj = root.join("build/debug/obj/app/src/main.o");
+        let obj = root.join("build/debug/obj/app/src/main.cpp.o");
         assert!(obj.is_file());
         fs::remove_file(&obj).unwrap();
         let summary = build(root, None, "debug").unwrap();

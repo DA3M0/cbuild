@@ -197,8 +197,10 @@ pub fn plan(
             let (dep_includes, dep_defines) = &inherited[name.as_str()];
 
             for source in &combined {
-                let obj = obj_dir.join(source).with_extension("o");
-                let dep_out = obj.with_extension("d");
+                // Keep the full source filename (e.g. `foo.c.o` vs `foo.cpp.o`)
+                // so same-basename C/C++ sources never collide on one object.
+                let obj = obj_dir.join(format!("{}.o", source.display()));
+                let dep_out = obj_dir.join(format!("{}.d", source.display()));
                 let is_c = source.extension().is_some_and(|ext| ext == "c");
                 let std_flag = if is_c {
                     profile.c_standard.map(|s| s.flag())
@@ -223,7 +225,7 @@ pub fn plan(
                     },
                     source,
                     &obj,
-                    &obj.with_extension("d"),
+                    &dep_out,
                 );
                 nodes.push(Node {
                     label: format!("{} {}", if is_c { "CC" } else { "CXX" }, source.display()),

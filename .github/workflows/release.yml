@@ -38,6 +38,7 @@ jobs:
         id: package
         run: |
           set -euxo pipefail
+          trap 'echo "::error::pkg-failed pwd=$(pwd)"; find target -name cbuild -type f 2>/dev/null | while read f; do echo "::error::found:$f"; done; ls target 2>/dev/null | while read d; do echo "::error::targetdir:$d"; done' ERR
           version="${GITHUB_REF_NAME#v}"
           pkg="cbuild-${version}-${{ matrix.target }}"
           dir="${RUNNER_TEMP}/${pkg}"

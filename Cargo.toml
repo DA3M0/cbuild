@@ -8,4 +8,6 @@ description = "A declarative, package-manager-free build system for C/C++"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2"
+toml = "0.8"

@@ -15,6 +15,11 @@ pub struct Cli {
 pub enum Command {
     /// Initialize a new cbuild project in the current directory
     Init,
+    /// Create a new directory and scaffold a cbuild project in it
+    New {
+        /// Name of the project and its directory
+        name: String,
+    },
     /// Build a target (defaults to the project's default target)
     Build {
         /// Target name; omit to build the default target

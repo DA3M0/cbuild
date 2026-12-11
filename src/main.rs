@@ -38,6 +38,7 @@ fn main() {
 fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
     match command {
         Command::Init => cmd_init(),
+        Command::New { name } => cmd_new(&name),
         Command::Build {
             target,
             profile,
@@ -106,40 +107,61 @@ fn cmd_init() -> Result<()> {
         bail!("cbuild.toml already exists in this directory");
     }
 
-    let name = project_name()?;
+    let raw = std::env::current_dir()
+        .context("failed to read current directory")?
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("app")
+        .to_owned();
+    let name = project_name_from(&raw);
 
-    fs::write(manifest, initial_manifest(&name))
-        .with_context(|| format!("failed to write {}", manifest.display()))?;
-
-    fs::create_dir_all("src").context("failed to create src/")?;
-    fs::write(Path::new("src/main.cpp"), INITIAL_MAIN).context("failed to write src/main.cpp")?;
-
-    println!("created new cbuild project `{name}`");
+    scaffold(Path::new("."), &name)?;
+    println!("created new cbuild project in current directory");
     println!("next steps:");
     println!("  cbuild build");
-    return Ok(());
+    Ok(())
+}
 
-    fn project_name() -> Result<String> {
-        let dir = std::env::current_dir().context("failed to read current directory")?;
-        let name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("app")
-            .to_owned();
-        let name: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        if name.is_empty() || name.chars().all(|c| c == '_') {
-            return Ok("app".to_owned());
-        }
-        Ok(name)
+fn cmd_new(name: &str) -> Result<()> {
+    let dir = Path::new(name);
+    if dir.exists() {
+        bail!("directory `{name}` already exists");
+    }
+
+    scaffold(dir, &project_name_from(name))?;
+    println!("created new cbuild project `{name}` in {}/", dir.display());
+    println!("next steps:");
+    println!("  cd {name}");
+    println!("  cbuild build");
+    Ok(())
+}
+
+/// Write cbuild.toml + src/main.cpp into `dir` (created if needed).
+fn scaffold(dir: &Path, name: &str) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    fs::write(dir.join("cbuild.toml"), initial_manifest(name))
+        .with_context(|| format!("failed to write {}/cbuild.toml", dir.display()))?;
+    fs::create_dir_all(dir.join("src")).context("failed to create src/")?;
+    fs::write(dir.join("src/main.cpp"), INITIAL_MAIN)
+        .with_context(|| format!("failed to write {}/src/main.cpp", dir.display()))?;
+    Ok(())
+}
+
+fn project_name_from(raw: &str) -> String {
+    let name: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() || name.chars().all(|c| c == '_') {
+        "app".to_owned()
+    } else {
+        name
     }
 }
 
@@ -172,3 +194,19 @@ int main() {
     return 0;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaffold_creates_project_files() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold(dir.path(), "demo").unwrap();
+        assert!(dir.path().join("cbuild.toml").is_file());
+        assert!(dir.path().join("src/main.cpp").is_file());
+        // manifest carries the project name
+        let manifest = fs::read_to_string(dir.path().join("cbuild.toml")).unwrap();
+        assert!(manifest.contains(r#"name = "demo""#));
+    }
+}

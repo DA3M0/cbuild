@@ -9,6 +9,7 @@ description = "A declarative, package-manager-free build system for C/C++"
 anyhow = "1"
 blake3 = "1.8.9"
 clap = { version = "4", features = ["derive"] }
+ctrlc = "3.5.4"
 globset = "0.4.22"
 redb = "5.0.1"
 serde = { version = "1.0.230", features = ["derive"] }

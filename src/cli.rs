@@ -25,6 +25,9 @@ pub enum Command {
         /// Print full commands instead of short labels
         #[arg(short, long)]
         verbose: bool,
+        /// Number of parallel jobs (defaults to CPU count)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
     },
     /// Build and run a target, passing extra arguments to it
     Run {
@@ -39,6 +42,9 @@ pub enum Command {
         /// Arguments forwarded to the built executable (after --)
         #[arg(last = true)]
         args: Vec<String>,
+        /// Number of parallel jobs (defaults to CPU count)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
     },
     /// Build and run all targets marked test = true
     Test,

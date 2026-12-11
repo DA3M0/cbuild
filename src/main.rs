@@ -19,21 +19,40 @@ use cli::Command;
 
 fn main() {
     let cli = cli::Cli::parse();
-    if let Err(err) = run(cli.command) {
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let cancelled = cancelled.clone();
+        let _ = ctrlc::set_handler(move || {
+            // First Ctrl-C: stop dispatching, let running jobs finish.
+            // Second Ctrl-C: exit immediately.
+            if cancelled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+        });
+    }
+    if let Err(err) = run(cli.command, &cancelled) {
         eprintln!("error: {err:#}");
         std::process::exit(1);
     }
 }
 
-fn run(command: Command) -> Result<()> {
+fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
     match command {
         Command::Init => cmd_init(),
         Command::Build {
             target,
             profile,
             verbose,
+            jobs,
         } => {
-            build::cmd_build(Path::new("."), target.as_deref(), &profile, verbose)?;
+            build::cmd_build(
+                Path::new("."),
+                target.as_deref(),
+                &profile,
+                verbose,
+                jobs_value(jobs),
+                cancelled,
+            )?;
             Ok(())
         }
         Command::Run {
@@ -41,12 +60,29 @@ fn run(command: Command) -> Result<()> {
             profile,
             verbose,
             args,
-        } => build::cmd_run(Path::new("."), target.as_deref(), &profile, &args, verbose),
+            jobs,
+        } => build::cmd_run(
+            Path::new("."),
+            target.as_deref(),
+            &profile,
+            &args,
+            verbose,
+            jobs_value(jobs),
+            cancelled,
+        ),
         Command::Test => bail!("`cbuild test` is not implemented yet (Step 6)"),
         Command::Compiledb => bail!("`cbuild compiledb` is not implemented yet (Step 6)"),
         Command::Graph { dot } => build::cmd_graph(Path::new("."), dot),
         Command::Clean { .. } => bail!("`cbuild clean` is not implemented yet (Step 6)"),
     }
+}
+
+fn jobs_value(jobs: Option<usize>) -> usize {
+    jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
 }
 
 fn cmd_init() -> Result<()> {

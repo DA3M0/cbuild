@@ -1,0 +1,283 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use anyhow::{Result, bail};
+
+use crate::executor::{self, Job};
+use crate::graph::{self, Plan};
+use crate::state::State;
+
+use super::BuildSummary;
+
+const TMP_SUFFIX: &str = ".cbuild-tmp";
+
+/// Shared scheduler state.
+struct Shared {
+    queue: Mutex<VecDeque<usize>>,
+    cv: Condvar,
+    remaining: Mutex<usize>,
+    fingerprints: Mutex<Vec<Option<String>>>,
+    counters: Mutex<BuildSummary>,
+    failure: Mutex<Option<String>>,
+    indegree: Mutex<Vec<usize>>,
+}
+
+impl Shared {
+    fn stop_requested(&self, cancel: &AtomicBool) -> bool {
+        self.failure.lock().unwrap().is_some() || cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// Execute the plan's DAG on `jobs` threads. Nodes whose fingerprint matches
+/// stored state are skipped; running jobs write to temp files and rename on
+/// success so an interrupted build never leaves a corrupt artifact that
+/// would pass fingerprint checks.
+pub fn run_dag(
+    root: &Path,
+    plan: &Plan,
+    state: &State,
+    jobs: usize,
+    verbose: bool,
+    cancel: &AtomicBool,
+) -> Result<BuildSummary> {
+    let n = plan.nodes.len();
+    if n == 0 {
+        return Ok(BuildSummary { rebuilt: 0, reused: 0 });
+    }
+
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let indegree: Vec<usize> = plan.nodes.iter().map(|node| node.deps.len()).collect();
+    for (i, node) in plan.nodes.iter().enumerate() {
+        for &d in &node.deps {
+            dependents[d].push(i);
+        }
+    }
+
+    let shared = Arc::new(Shared {
+        queue: Mutex::new(VecDeque::from_iter(
+            (0..n).filter(|&i| plan.nodes[i].deps.is_empty()),
+        )),
+        cv: Condvar::new(),
+        remaining: Mutex::new(n),
+        fingerprints: Mutex::new(vec![None; n]),
+        counters: Mutex::new(BuildSummary { rebuilt: 0, reused: 0 }),
+        failure: Mutex::new(None),
+        indegree: Mutex::new(indegree),
+    });
+
+    std::thread::scope(|scope| {
+        let dependents_ref = &dependents;
+        for _ in 0..jobs {
+            let shared = &shared;
+            scope.spawn(move || worker(root, plan, state, verbose, cancel, shared, &dependents_ref));
+        }
+
+        // Wait for completion or an early stop.
+        let mut remaining = shared.remaining.lock().unwrap();
+        while *remaining > 0 {
+            if shared.stop_requested(cancel) {
+                break;
+            }
+            remaining = shared.cv.wait(remaining).unwrap();
+        }
+        shared.cv.notify_all();
+    });
+
+    if let Some(err) = shared.failure.lock().unwrap().take() {
+        bail!("{err}");
+    }
+    if cancel.load(Ordering::SeqCst) {
+        bail!("build interrupted");
+    }
+    let summary = *shared.counters.lock().unwrap();
+    Ok(summary)
+}
+
+fn worker(
+    root: &Path,
+    plan: &Plan,
+    state: &State,
+    verbose: bool,
+    cancel: &AtomicBool,
+    shared: &Shared,
+    dependents: &[Vec<usize>],
+) {
+    loop {
+        // Claim a ready node, or exit.
+        let idx = {
+            let mut queue = shared.queue.lock().unwrap();
+            loop {
+                if let Some(idx) = queue.pop_front() {
+                    break Some(idx);
+                }
+                if *shared.remaining.lock().unwrap() == 0 {
+                    break None;
+                }
+                if shared.stop_requested(cancel) {
+                    break None;
+                }
+                queue = shared.cv.wait(queue).unwrap();
+            }
+        };
+        let Some(idx) = idx else { return };
+
+        if let Err(err) = process(idx, root, plan, state, verbose, cancel, shared, dependents) {
+            let mut failure = shared.failure.lock().unwrap();
+            if failure.is_none() {
+                *failure = Some(err.to_string());
+            }
+            shared.cv.notify_all();
+            return;
+        }
+    }
+}
+
+fn process(
+    idx: usize,
+    root: &Path,
+    plan: &Plan,
+    state: &State,
+    verbose: bool,
+    cancel: &AtomicBool,
+    shared: &Shared,
+    dependents: &[Vec<usize>],
+) -> Result<()> {
+    let node = &plan.nodes[idx];
+    let entry = state.get(&node.key)?;
+    let input_hashes: Vec<String> = {
+        let fingerprints = shared.fingerprints.lock().unwrap();
+        node.deps
+            .iter()
+            .map(|&d| fingerprints[d].clone().expect("dependency completed"))
+            .collect()
+    };
+
+    let effective = match (&node.source, &entry) {
+        (Some(source), Some(entry)) => graph::fingerprint::compile_input_hash(
+            root,
+            &node.key,
+            source,
+            &entry.dep_files,
+        ),
+        _ => Some(graph::fingerprint::aggregate_input_hash(
+            &node.key,
+            &input_hashes,
+        )),
+    };
+
+    if let (Some(effective), Some(entry)) = (&effective, &entry) {
+        if *effective == entry.input_hash {
+            shared.fingerprints.lock().unwrap()[idx] = Some(entry.input_hash.clone());
+            shared.counters.lock().unwrap().reused += 1;
+            finish(idx, shared, dependents);
+            return Ok(());
+        }
+    }
+
+    // Stop before starting new work if a failure or cancellation is pending.
+    if shared.stop_requested(cancel) {
+        return Ok(());
+    }
+
+    run_node(node, root, verbose)?;
+
+    let hash = match (&node.source, &node.dep_file) {
+        (Some(source), Some(dep_file)) => {
+            let dep_files = crate::scan::parse_depfile(&root.join(dep_file))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            let hash = graph::fingerprint::compile_input_hash(root, &node.key, source, &dep_files)
+                .expect("source just compiled");
+            state.put(
+                &node.key,
+                &crate::state::Entry {
+                    input_hash: hash.clone(),
+                    dep_files,
+                },
+            )?;
+            hash
+        }
+        _ => {
+            let hash = graph::fingerprint::aggregate_input_hash(&node.key, &input_hashes);
+            state.put(
+                &node.key,
+                &crate::state::Entry {
+                    input_hash: hash.clone(),
+                    dep_files: Vec::new(),
+                },
+            )?;
+            hash
+        }
+    };
+    shared.fingerprints.lock().unwrap()[idx] = Some(hash);
+    shared.counters.lock().unwrap().rebuilt += 1;
+    finish(idx, shared, dependents);
+    Ok(())
+}
+
+fn finish(idx: usize, shared: &Shared, dependents: &[Vec<usize>]) {
+    let mut queue = shared.queue.lock().unwrap();
+    let mut indegree = shared.indegree.lock().unwrap();
+    for &dep in &dependents[idx] {
+        indegree[dep] -= 1;
+        if indegree[dep] == 0 {
+            queue.push_back(dep);
+        }
+    }
+    drop(queue);
+    drop(indegree);
+    let mut remaining = shared.remaining.lock().unwrap();
+    *remaining -= 1;
+    shared.cv.notify_all();
+}
+
+/// Run a node's command with all declared outputs redirected to temp files;
+/// rename them into place only after the command succeeds.
+fn run_node(node: &graph::Node, root: &Path, verbose: bool) -> Result<()> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(output) = &node.output {
+        pairs.push(tmp_pair(output));
+    }
+    if let Some(dep_file) = &node.dep_file {
+        pairs.push(tmp_pair(dep_file));
+    }
+
+    let mut args = node.args.clone();
+    for (final_path, tmp) in &pairs {
+        for arg in args.iter_mut() {
+            if arg == final_path {
+                *arg = tmp.clone();
+            }
+        }
+        let _ = std::fs::remove_file(root.join(tmp));
+    }
+
+    let job = Job {
+        program: node.program.clone(),
+        args,
+        label: node.label.clone(),
+        cwd: root.to_owned(),
+    };
+    executor::run_job(&job, verbose)?;
+
+    for (final_path, tmp) in &pairs {
+        std::fs::rename(root.join(tmp), root.join(final_path)).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to install `{}` from `{}`: {err}",
+                root.join(final_path).display(),
+                root.join(tmp).display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn tmp_pair(final_path: &Path) -> (String, String) {
+    let final_str = final_path.display().to_string();
+    let tmp = format!("{final_str}{TMP_SUFFIX}");
+    (final_str, tmp)
+}

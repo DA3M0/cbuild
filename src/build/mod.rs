@@ -4,7 +4,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::config::{self, Resolved, TargetDef};
-use crate::executor::{self, Job};
+mod schedule;
+
 use crate::graph;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub fn cmd_build(
     target_arg: Option<&str>,
     profile_name: &str,
     verbose: bool,
+    jobs: usize,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<BuildSummary> {
     let resolved = config::load(root)?;
     let profile = resolve_profile(&resolved, profile_name)?.clone();
@@ -61,91 +64,13 @@ pub fn cmd_build(
     std::fs::create_dir_all(&state_dir)?;
     let state = crate::state::State::open(&state_dir.join("state"))?;
 
-    let mut fingerprints: Vec<String> = Vec::with_capacity(plan.nodes.len());
-    let mut rebuilt = 0;
-    let mut reused = 0;
-
-    for node in &plan.nodes {
-        let entry = state.get(&node.key)?;
-        let input_hashes: Vec<String> = node
-            .deps
-            .iter()
-            .map(|&i| fingerprints[i].clone())
-            .collect();
-
-        let effective = match (&node.source, &entry) {
-            (Some(source), Some(entry)) => graph::fingerprint::compile_input_hash(
-                root,
-                &node.key,
-                source,
-                &entry.dep_files,
-            ),
-            _ => Some(graph::fingerprint::aggregate_input_hash(
-                &node.key,
-                &input_hashes,
-            )),
-        };
-
-        if let (Some(effective), Some(entry)) = (&effective, &entry) {
-            if *effective == entry.input_hash {
-                fingerprints.push(entry.input_hash.clone());
-                reused += 1;
-                continue;
-            }
-        }
-
-        executor::run_job(
-            &Job {
-                program: node.program.clone(),
-                args: node.args.clone(),
-                label: node.label.clone(),
-                cwd: root.to_owned(),
-            },
-            verbose,
-        )?;
-        rebuilt += 1;
-
-        let hash = match (&node.source, &node.dep_file) {
-            (Some(source), Some(dep_file)) => {
-                let dep_files = crate::scan::parse_depfile(&root.join(dep_file))
-                    .unwrap_or_else(|_| Vec::new())
-                    .into_iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>();
-                let hash = graph::fingerprint::compile_input_hash(root, &node.key, source, &dep_files)
-                    .context("source disappeared during build")?;
-                state.put(
-                    &node.key,
-                    &crate::state::Entry {
-                        input_hash: hash.clone(),
-                        dep_files,
-                    },
-                )?;
-                hash
-            }
-            _ => {
-                let hash =
-                    graph::fingerprint::aggregate_input_hash(&node.key, &input_hashes);
-                state.put(
-                    &node.key,
-                    &crate::state::Entry {
-                        input_hash: hash.clone(),
-                        dep_files: Vec::new(),
-                    },
-                )?;
-                hash
-            }
-        };
-        fingerprints.push(hash);
-    }
+    let summary = schedule::run_dag(root, &plan, &state, jobs, verbose, cancel)?;
 
     println!(
         "Built `{}` ({} rebuilt, {} reused, profile {profile_name})",
-        plan.target,
-        rebuilt,
-        reused
+        plan.target, summary.rebuilt, summary.reused
     );
-    Ok(BuildSummary { rebuilt, reused })
+    Ok(summary)
 }
 
 pub fn cmd_run(
@@ -154,6 +79,8 @@ pub fn cmd_run(
     profile_name: &str,
     args: &[String],
     verbose: bool,
+    jobs: usize,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     {
         let resolved = config::load(root)?;
@@ -171,7 +98,7 @@ pub fn cmd_run(
         }
     }
 
-    cmd_build(root, target_arg, profile_name, verbose)?;
+    cmd_build(root, target_arg, profile_name, verbose, jobs, cancel)?;
 
     let binary = {
         let resolved = config::load(root)?;
@@ -273,10 +200,25 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn write(root: &Path, rel: &str, content: &str) {
+    fn build(
+        root: &Path,
+        target: Option<&str>,
+        profile: &str,
+    ) -> anyhow::Result<BuildSummary> {
+        cmd_build(
+            root,
+            target,
+            profile,
+            false,
+            4,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    fn write(root: &Path, rel: &str, content: impl AsRef<str>) {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
+        fs::write(path, content.as_ref()).unwrap();
     }
 
     #[test]
@@ -308,7 +250,7 @@ int main() { std::puts("hello from cbuild"); return 0; }
 "#,
         );
 
-        cmd_build(root, None, "debug", false).unwrap();
+        build(root, None, "debug").unwrap();
 
         let binary = root.join("build/debug/app");
         assert!(binary.is_file(), "binary missing at {}", binary.display());
@@ -362,7 +304,7 @@ int main() { std::printf("%d\n", answer()); return 0; }
 "#,
         );
 
-        cmd_build(root, None, "debug", false).unwrap();
+        build(root, None, "debug").unwrap();
         assert!(root.join("build/debug/libcore.a").is_file());
 
         let output = Command::new(root.join("build/debug/app")).output().unwrap();
@@ -403,7 +345,7 @@ int main() { std::printf("%d\n", answer()); return 0; }
 "#,
         );
 
-        cmd_build(root, None, "debug", false).unwrap();
+        build(root, None, "debug").unwrap();
         assert!(root.join("build/debug/libcore.so").is_file());
 
         let output = Command::new(root.join("build/debug/app")).output().unwrap();
@@ -429,9 +371,7 @@ sources = ["src/**.cpp"]
         );
         write(root, "src/bad.cpp", "this is not C++");
 
-        let err = cmd_build(root, None, "debug", false)
-            .unwrap_err()
-            .to_string();
+        let err = build(root, None, "debug").unwrap_err().to_string();
         assert!(err.contains("CXX src/bad.cpp failed"), "got: {err}");
     }
 
@@ -453,9 +393,7 @@ sources = ["src/**.cpp"]
         );
         write(root, "src/main.cpp", "int main(){}");
 
-        let err = cmd_build(root, None, "nightly", false)
-            .unwrap_err()
-            .to_string();
+        let err = build(root, None, "nightly").unwrap_err().to_string();
         assert!(err.contains("unknown profile `nightly`"), "got: {err}");
         assert!(err.contains("debug, release"), "got: {err}");
     }
@@ -506,29 +444,29 @@ int value() { return VALUE; }
         );
 
         // 1. first build: everything runs
-        let first = cmd_build(root, None, "debug", false).unwrap();
+        let first = build(root, None, "debug").unwrap();
         assert_eq!(first.rebuilt, 4, "main, core, ar, link");
 
         // 2. no changes: everything reused
-        let second = cmd_build(root, None, "debug", false).unwrap();
+        let second = build(root, None, "debug").unwrap();
         assert_eq!((second.rebuilt, second.reused), (0, 4));
 
         // 3. touch (same content): still reused
         let text = std::fs::read_to_string(root.join("src/main.cpp")).unwrap();
         std::fs::write(root.join("src/main.cpp"), text).unwrap();
-        let third = cmd_build(root, None, "debug", false).unwrap();
+        let third = build(root, None, "debug").unwrap();
         assert_eq!(third.rebuilt, 0);
 
         // 4. header change: both compile units and both aggregates rerun
         let header = std::fs::read_to_string(root.join("include/shared.h")).unwrap();
         std::fs::write(root.join("include/shared.h"), header + "\n// changed\n").unwrap();
-        let fourth = cmd_build(root, None, "debug", false).unwrap();
+        let fourth = build(root, None, "debug").unwrap();
         assert_eq!(fourth.rebuilt, 4);
 
         // 5. single source change: that unit + link rerun; core and archive reused
         let main = std::fs::read_to_string(root.join("src/main.cpp")).unwrap();
         std::fs::write(root.join("src/main.cpp"), main + "\n// changed\n").unwrap();
-        let fifth = cmd_build(root, None, "debug", false).unwrap();
+        let fifth = build(root, None, "debug").unwrap();
         assert_eq!((fifth.rebuilt, fifth.reused), (2, 2));
 
         // output still correct after all the churn
@@ -555,10 +493,59 @@ sources = ["src/**.cpp"]
         );
         write(root, "src/main.cpp", "int main() { return 0; }");
 
-        cmd_build(root, None, "debug", false).unwrap();
+        build(root, None, "debug").unwrap();
         // simulate a flag change by building under a different profile,
         // which has its own state and objects
-        let summary = cmd_build(root, None, "release", false).unwrap();
+        let summary = build(root, None, "release").unwrap();
         assert_eq!(summary.rebuilt, 2);
+    }
+
+    #[test]
+    fn parallel_build_many_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut manifest = String::from(
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["units"]
+includes = ["include"]
+
+[target.units]
+type = "static"
+sources = ["lib/**.cpp"]
+includes = ["include"]
+"#,
+        );
+        write(root, "cbuild.toml", manifest);
+        write(root, "include/values.h", "#pragma once\nint value(int i);\n");
+        let mut main_src = String::from("#include <cstdio>\n#include \"values.h\"\nint main() {");
+        for i in 0..8 {
+            write(
+                root,
+                &format!("lib/u{i}.cpp"),
+                &format!("#include \"values.h\"\nint value(int /*{i}*/ i) {{ return i; }}\n"),
+            );
+            write(root, &format!("lib/fill{i}.cpp"), "// independent unit\n");
+            main_src += &format!("std::printf(\"%d\\n\", value({i}));");
+        }
+        main_src += "return 0; }\n";
+        write(root, "src/main.cpp", &main_src);
+
+
+        let first = build(root, None, "debug").unwrap();
+        // 8 units + 8 fillers + main + archive + link
+        assert_eq!(first.rebuilt, 19);
+
+        let second = build(root, None, "debug").unwrap();
+        assert_eq!((second.rebuilt, second.reused), (0, 19));
+
+        let output = Command::new(root.join("build/debug/app")).output().unwrap();
+        assert!(output.status.success());
     }
 }

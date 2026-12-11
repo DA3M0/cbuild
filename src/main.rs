@@ -41,7 +41,7 @@ fn run(command: Command) -> Result<()> {
         } => build::cmd_run(Path::new("."), target.as_deref(), &profile, &args, verbose),
         Command::Test => bail!("`cbuild test` is not implemented yet (Step 6)"),
         Command::Compiledb => bail!("`cbuild compiledb` is not implemented yet (Step 6)"),
-        Command::Graph { .. } => bail!("`cbuild graph` is not implemented yet (Step 3)"),
+        Command::Graph { dot } => build::cmd_graph(Path::new("."), dot),
         Command::Clean { .. } => bail!("`cbuild clean` is not implemented yet (Step 6)"),
     }
 }

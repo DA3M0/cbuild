@@ -1,3 +1,4 @@
+mod build;
 mod cli;
 mod config;
 mod executor;
@@ -27,8 +28,17 @@ fn main() {
 fn run(command: Command) -> Result<()> {
     match command {
         Command::Init => cmd_init(),
-        Command::Build { .. } => bail!("`cbuild build` is not implemented yet (Step 2)"),
-        Command::Run { .. } => bail!("`cbuild run` is not implemented yet (Step 2)"),
+        Command::Build {
+            target,
+            profile,
+            verbose,
+        } => build::cmd_build(Path::new("."), target.as_deref(), &profile, verbose),
+        Command::Run {
+            target,
+            profile,
+            verbose,
+            args,
+        } => build::cmd_run(Path::new("."), target.as_deref(), &profile, &args, verbose),
         Command::Test => bail!("`cbuild test` is not implemented yet (Step 6)"),
         Command::Compiledb => bail!("`cbuild compiledb` is not implemented yet (Step 6)"),
         Command::Graph { .. } => bail!("`cbuild graph` is not implemented yet (Step 3)"),

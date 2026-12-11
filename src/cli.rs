@@ -22,6 +22,9 @@ pub enum Command {
         /// Build profile (e.g. debug, release)
         #[arg(short, long, default_value = "debug")]
         profile: String,
+        /// Print full commands instead of short labels
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Build and run a target, passing extra arguments to it
     Run {
@@ -30,6 +33,9 @@ pub enum Command {
         /// Build profile (e.g. debug, release)
         #[arg(short, long, default_value = "debug")]
         profile: String,
+        /// Print full commands instead of short labels
+        #[arg(short, long)]
+        verbose: bool,
         /// Arguments forwarded to the built executable (after --)
         #[arg(last = true)]
         args: Vec<String>,

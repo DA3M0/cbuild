@@ -12,8 +12,6 @@ pub struct Config {
     pub profile: BTreeMap<String, Profile>,
     #[serde(default)]
     pub target: BTreeMap<String, TargetDef>,
-    #[serde(default, rename = "external")]
-    pub externals: BTreeMap<String, ExternalDep>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -185,10 +183,6 @@ pub struct CompileTarget {
     #[serde(default)]
     pub deps: Vec<String>,
     #[serde(default)]
-    pub packages: Vec<String>,
-    #[serde(default)]
-    pub externals: Vec<String>,
-    #[serde(default)]
     pub warnings: WarningLevel,
     #[serde(default)]
     pub test: bool,
@@ -205,24 +199,3 @@ pub struct CustomTarget {
     pub deps: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
-pub enum ExternalDep {
-    PkgConfig {
-        /// pkg-config package name; defaults to the dependency key
-        package: Option<String>,
-    },
-    Vendored {
-        path: String,
-    },
-    #[serde(rename_all = "kebab-case")]
-    Prebuilt {
-        #[serde(default)]
-        include_dirs: Vec<String>,
-        #[serde(default)]
-        lib_dirs: Vec<String>,
-        #[serde(default)]
-        libs: Vec<String>,
-    },
-    Disabled,
-}

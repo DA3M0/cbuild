@@ -10,8 +10,8 @@ use thiserror::Error;
 
 #[allow(unused_imports)]
 pub use model::{
-    CompileTarget, Config, CStandard, CxxStandard, CustomTarget, ExternalDep, Profile, TargetDef,
-    Toolchain, WarningLevel,
+    CompileTarget, Config, CStandard, CxxStandard, CustomTarget, Profile, TargetDef, Toolchain,
+    WarningLevel,
 };
 
 pub const MANIFEST_NAME: &str = "cbuild.toml";
@@ -30,14 +30,10 @@ pub enum ConfigError {
     EmptyCommand(String),
     #[error("custom target `{0}` has no `outputs`")]
     EmptyOutputs(String),
-    #[error("target `{0}` references unknown external dependency `{1}`")]
-    UnknownExternal(String, String),
     #[error("`default_target` is `{0}` but no such target exists")]
     UnknownDefaultTarget(String),
     #[error("no targets are defined")]
     NoTargets,
-    #[error("unknown external dependency mode for `{0}`")]
-    UnknownExternalMode(String),
 }
 
 /// A parsed and validated configuration, with built-in profiles merged in.
@@ -143,22 +139,6 @@ fn validate(resolved: &Resolved) -> Result<()> {
             }
         }
 
-        if let Some(t) = def.compile() {
-            for external in &t.externals {
-                if !config.externals.contains_key(external) {
-                    return Err(ConfigError::UnknownExternal(name.clone(), external.clone()).into());
-                }
-            }
-        }
-
-        // Unused fields for external deps are caught by serde; here we only
-        // check that a declared external is well-formed for its mode.
-        for (ext_name, ext) in &config.externals {
-            if let ExternalDep::PkgConfig { .. } = ext {
-                // package name defaults to the key; nothing to check yet
-                let _ = ext_name;
-            }
-        }
     }
 
     if let Some(default_target) = &config.project.default_target {
@@ -347,60 +327,6 @@ mod tests {
         let text = text.replace("command = [\"protoc\"]", "command = []");
         let err = parse(&text).unwrap_err().to_string();
         assert!(err.contains("empty `command`"), "got: {err}");
-    }
-
-    #[test]
-    fn unknown_external_is_rejected() {
-        let text = r#"
-            [project]
-            name = "demo"
-
-            [target.app]
-            type = "executable"
-            sources = ["src/**.cpp"]
-            externals = ["openssl"]
-        "#;
-        let err = parse(text).unwrap_err().to_string();
-        assert!(err.contains("unknown external dependency `openssl`"), "got: {err}");
-    }
-
-    #[test]
-    fn external_modes_parse() {
-        let text = r#"
-            [project]
-            name = "demo"
-
-            [target.app]
-            type = "executable"
-            sources = ["src/**.cpp"]
-            externals = ["ssl", "mylib", "old"]
-
-            [external.ssl]
-            mode = "pkg-config"
-
-            [external.mylib]
-            mode = "vendored"
-            path = "third_party/mylib"
-
-            [external.old]
-            mode = "disabled"
-        "#;
-        let resolved = parse(text).unwrap();
-        assert!(matches!(
-            resolved.config.externals["ssl"],
-            ExternalDep::PkgConfig { package: None }
-        ));
-        assert_eq!(
-            match &resolved.config.externals["mylib"] {
-                ExternalDep::Vendored { path } => path.as_str(),
-                _ => panic!("expected vendored"),
-            },
-            "third_party/mylib"
-        );
-        assert!(matches!(
-            resolved.config.externals["old"],
-            ExternalDep::Disabled
-        ));
     }
 
     #[test]

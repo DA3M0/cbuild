@@ -85,17 +85,6 @@ pub fn plan(
     let has_shared = order
         .iter()
         .any(|name| matches!(config.target[name], TargetDef::Shared(_)));
-    let needs_pkg_config = order.iter().any(|name| {
-        config
-            .target[name]
-            .compile()
-            .is_some_and(|c| !c.packages.is_empty() || !c.externals.is_empty())
-    });
-    if needs_pkg_config {
-        eprintln!(
-            "warning: `packages`/`externals` are ignored until pkg-config support lands (Step 10)"
-        );
-    }
 
     let build_dir = root.join("build").join(profile_name);
     let mut nodes: Vec<Node> = Vec::new();

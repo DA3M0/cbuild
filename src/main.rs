@@ -2,7 +2,6 @@ mod build;
 mod cli;
 mod config;
 mod executor;
-mod external;
 mod graph;
 mod scan;
 mod state;

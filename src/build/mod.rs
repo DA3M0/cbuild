@@ -7,12 +7,18 @@ use crate::config::{self, Resolved, TargetDef};
 use crate::executor::{self, Job};
 use crate::graph;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildSummary {
+    pub rebuilt: usize,
+    pub reused: usize,
+}
+
 pub fn cmd_build(
     root: &Path,
     target_arg: Option<&str>,
     profile_name: &str,
     verbose: bool,
-) -> Result<()> {
+) -> Result<BuildSummary> {
     let resolved = config::load(root)?;
     let profile = resolve_profile(&resolved, profile_name)?.clone();
     let target_name = resolve_target(&resolved, target_arg)?;
@@ -26,7 +32,7 @@ pub fn cmd_build(
         TargetDef::Executable(_) | TargetDef::Static(_) | TargetDef::Shared(_) => {}
         TargetDef::Interface(_) => {
             println!("nothing to build for `{target_name}`");
-            return Ok(());
+            return Ok(BuildSummary { rebuilt: 0, reused: 0 });
         }
         TargetDef::Custom(_) => bail!("custom targets are not supported yet (Step 8)"),
     }
@@ -48,20 +54,98 @@ pub fn cmd_build(
         }
     }
 
-    let jobs = plan.nodes.iter().map(|node| Job {
-        program: node.program.clone(),
-        args: node.args.clone(),
-        label: node.label.clone(),
-        cwd: root.to_owned(),
-    });
-    executor::run_sequential(jobs, verbose)?;
+    let state_dir = root
+        .join("build")
+        .join(profile_name)
+        .join(".cbuild");
+    std::fs::create_dir_all(&state_dir)?;
+    let state = crate::state::State::open(&state_dir.join("state"))?;
+
+    let mut fingerprints: Vec<String> = Vec::with_capacity(plan.nodes.len());
+    let mut rebuilt = 0;
+    let mut reused = 0;
+
+    for node in &plan.nodes {
+        let entry = state.get(&node.key)?;
+        let input_hashes: Vec<String> = node
+            .deps
+            .iter()
+            .map(|&i| fingerprints[i].clone())
+            .collect();
+
+        let effective = match (&node.source, &entry) {
+            (Some(source), Some(entry)) => graph::fingerprint::compile_input_hash(
+                root,
+                &node.key,
+                source,
+                &entry.dep_files,
+            ),
+            _ => Some(graph::fingerprint::aggregate_input_hash(
+                &node.key,
+                &input_hashes,
+            )),
+        };
+
+        if let (Some(effective), Some(entry)) = (&effective, &entry) {
+            if *effective == entry.input_hash {
+                fingerprints.push(entry.input_hash.clone());
+                reused += 1;
+                continue;
+            }
+        }
+
+        executor::run_job(
+            &Job {
+                program: node.program.clone(),
+                args: node.args.clone(),
+                label: node.label.clone(),
+                cwd: root.to_owned(),
+            },
+            verbose,
+        )?;
+        rebuilt += 1;
+
+        let hash = match (&node.source, &node.dep_file) {
+            (Some(source), Some(dep_file)) => {
+                let dep_files = crate::scan::parse_depfile(&root.join(dep_file))
+                    .unwrap_or_else(|_| Vec::new())
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>();
+                let hash = graph::fingerprint::compile_input_hash(root, &node.key, source, &dep_files)
+                    .context("source disappeared during build")?;
+                state.put(
+                    &node.key,
+                    &crate::state::Entry {
+                        input_hash: hash.clone(),
+                        dep_files,
+                    },
+                )?;
+                hash
+            }
+            _ => {
+                let hash =
+                    graph::fingerprint::aggregate_input_hash(&node.key, &input_hashes);
+                state.put(
+                    &node.key,
+                    &crate::state::Entry {
+                        input_hash: hash.clone(),
+                        dep_files: Vec::new(),
+                    },
+                )?;
+                hash
+            }
+        };
+        fingerprints.push(hash);
+    }
 
     println!(
-        "Built `{}` ({}, profile {profile_name})",
+        "Built `{}` ({} rebuilt, {} reused, profile {profile_name})",
         plan.target,
-        plan.output.display()
+        rebuilt,
+        reused
     );
-    Ok(())
+    Ok(BuildSummary { rebuilt, reused })
 }
 
 pub fn cmd_run(
@@ -374,5 +458,107 @@ sources = ["src/**.cpp"]
             .to_string();
         assert!(err.contains("unknown profile `nightly`"), "got: {err}");
         assert!(err.contains("debug, release"), "got: {err}");
+    }
+
+    #[test]
+    fn incremental_build_scenarios() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["core"]
+includes = ["include"]
+
+[target.core]
+type = "static"
+sources = ["lib/**.cpp"]
+includes = ["include"]
+"#,
+        );
+        write(
+            root,
+            "include/shared.h",
+            "#pragma once\n#define VALUE 42\n",
+        );
+        write(
+            root,
+            "src/main.cpp",
+            r#"#include <cstdio>
+#include "shared.h"
+int main() { std::printf("%d\n", VALUE); return 0; }
+"#,
+        );
+        write(
+            root,
+            "lib/core.cpp",
+            r#"#include "shared.h"
+int value() { return VALUE; }
+"#,
+        );
+
+        // 1. first build: everything runs
+        let first = cmd_build(root, None, "debug", false).unwrap();
+        assert_eq!(first.rebuilt, 4, "main, core, ar, link");
+
+        // 2. no changes: everything reused
+        let second = cmd_build(root, None, "debug", false).unwrap();
+        assert_eq!((second.rebuilt, second.reused), (0, 4));
+
+        // 3. touch (same content): still reused
+        let text = std::fs::read_to_string(root.join("src/main.cpp")).unwrap();
+        std::fs::write(root.join("src/main.cpp"), text).unwrap();
+        let third = cmd_build(root, None, "debug", false).unwrap();
+        assert_eq!(third.rebuilt, 0);
+
+        // 4. header change: both compile units and both aggregates rerun
+        let header = std::fs::read_to_string(root.join("include/shared.h")).unwrap();
+        std::fs::write(root.join("include/shared.h"), header + "\n// changed\n").unwrap();
+        let fourth = cmd_build(root, None, "debug", false).unwrap();
+        assert_eq!(fourth.rebuilt, 4);
+
+        // 5. single source change: that unit + link rerun; core and archive reused
+        let main = std::fs::read_to_string(root.join("src/main.cpp")).unwrap();
+        std::fs::write(root.join("src/main.cpp"), main + "\n// changed\n").unwrap();
+        let fifth = cmd_build(root, None, "debug", false).unwrap();
+        assert_eq!((fifth.rebuilt, fifth.reused), (2, 2));
+
+        // output still correct after all the churn
+        let output = Command::new(root.join("build/debug/app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+    }
+
+    #[test]
+    fn flag_change_forces_full_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+"#,
+        );
+        write(root, "src/main.cpp", "int main() { return 0; }");
+
+        cmd_build(root, None, "debug", false).unwrap();
+        // simulate a flag change by building under a different profile,
+        // which has its own state and objects
+        let summary = cmd_build(root, None, "release", false).unwrap();
+        assert_eq!(summary.rebuilt, 2);
     }
 }

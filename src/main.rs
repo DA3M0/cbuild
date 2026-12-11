@@ -32,7 +32,10 @@ fn run(command: Command) -> Result<()> {
             target,
             profile,
             verbose,
-        } => build::cmd_build(Path::new("."), target.as_deref(), &profile, verbose),
+        } => {
+            build::cmd_build(Path::new("."), target.as_deref(), &profile, verbose)?;
+            Ok(())
+        }
         Command::Run {
             target,
             profile,

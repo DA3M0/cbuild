@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use globset::GlobBuilder;
 
+pub mod fingerprint;
+
 use crate::config::{self, Config, Profile, Resolved, TargetDef};
 use crate::toolchain::Toolchain;
 
 /// A fully expanded, topologically ordered build plan.
 pub struct Plan {
     pub target: String,
-    /// Final artifact of the requested target.
+    /// Final artifact of the requested target (consumed by `cbuild run`).
+    #[allow(dead_code)]
     pub output: PathBuf,
     /// Nodes in dependency-first order; `deps` indexes into this Vec.
     pub nodes: Vec<Node>,
@@ -25,6 +28,12 @@ pub struct Node {
     pub deps: Vec<usize>,
     /// Artifact this node produces, if any (object, archive, shared lib, binary).
     pub output: Option<PathBuf>,
+    /// Stable identity: hash of program + full argument list.
+    pub key: String,
+    /// Compile input source, for compile nodes.
+    pub source: Option<PathBuf>,
+    /// Where the compiler writes discovered header dependencies.
+    pub dep_file: Option<PathBuf>,
 }
 
 pub fn plan(
@@ -124,6 +133,7 @@ pub fn plan(
 
             for source in &sources {
                 let obj = obj_dir.join(source).with_extension("o");
+                let dep_out = obj.with_extension("d");
                 let is_c = source.extension().is_some_and(|ext| ext == "c");
                 let std_flag = if is_c {
                     profile.c_standard.map(|s| s.flag())
@@ -138,24 +148,29 @@ pub fn plan(
                 unit_defines.extend(dep_defines.iter().cloned());
                 unit_defines.extend(profile.defines.iter().cloned());
 
+                let args = Toolchain::compile_args(
+                    std_flag,
+                    &flags,
+                    warnings,
+                    &dedup(unit_includes),
+                    &dedup(unit_defines),
+                    source,
+                    &obj,
+                    &obj.with_extension("d"),
+                );
                 nodes.push(Node {
                     label: format!(
                         "{} {}",
                         if is_c { "CC" } else { "CXX" },
                         source.display()
                     ),
+                    key: fingerprint::key_for(&program, &args),
                     program,
-                    args: Toolchain::compile_args(
-                        std_flag,
-                        &flags,
-                        warnings,
-                        &dedup(unit_includes),
-                        &dedup(unit_defines),
-                        source,
-                        &obj,
-                    ),
+                    args,
                     deps: Vec::new(),
                     output: Some(obj),
+                    source: Some(source.clone()),
+                    dep_file: Some(dep_out),
                 });
                 compile_nodes.push(nodes.len() - 1);
             }
@@ -185,10 +200,13 @@ pub fn plan(
                 deps.extend(dep_final);
                 nodes.push(Node {
                     label: format!("LINK {}", output.display()),
+                    key: fingerprint::key_for(&tc.cxx, &args),
                     program: tc.cxx.clone(),
                     args,
                     deps,
                     output: Some(output),
+                    source: None,
+                    dep_file: None,
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
@@ -198,10 +216,13 @@ pub fn plan(
                 args.extend(compile_nodes.iter().map(|&i| node_output(&nodes[i])));
                 nodes.push(Node {
                     label: format!("AR {}", output.display()),
+                    key: fingerprint::key_for(&tc.ar, &args),
                     program: tc.ar.clone(),
                     args,
                     deps: compile_nodes,
                     output: Some(output),
+                    source: None,
+                    dep_file: None,
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
@@ -219,10 +240,13 @@ pub fn plan(
                 deps.extend(dep_final);
                 nodes.push(Node {
                     label: format!("SO {}", output.display()),
+                    key: fingerprint::key_for(&tc.cxx, &args),
                     program: tc.cxx.clone(),
                     args,
                     deps,
                     output: Some(output),
+                    source: None,
+                    dep_file: None,
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }

@@ -13,24 +13,22 @@ pub struct Job {
     pub cwd: PathBuf,
 }
 
-/// Run jobs one at a time, streaming the child's output to our own stdio.
-pub fn run_sequential(jobs: impl IntoIterator<Item = Job>, verbose: bool) -> Result<()> {
-    for job in jobs {
-        if verbose {
-            println!("  $ {} {}", job.program.display(), job.args.join(" "));
-        } else {
-            println!("  {}", job.label);
-        }
+/// Run one job, streaming the child's output to our own stdio.
+pub fn run_job(job: &Job, verbose: bool) -> Result<()> {
+    if verbose {
+        println!("  $ {} {}", job.program.display(), job.args.join(" "));
+    } else {
+        println!("  {}", job.label);
+    }
 
-        let status = Command::new(&job.program)
-            .args(&job.args)
-            .current_dir(&job.cwd)
-            .status()
-            .map_err(|err| anyhow::anyhow!("failed to spawn `{}`: {err}", job.program.display()))?;
+    let status = Command::new(&job.program)
+        .args(&job.args)
+        .current_dir(&job.cwd)
+        .status()
+        .map_err(|err| anyhow::anyhow!("failed to spawn `{}`: {err}", job.program.display()))?;
 
-        if !status.success() {
-            bail!("{} failed with {status}", job.label);
-        }
+    if !status.success() {
+        bail!("{} failed with {status}", job.label);
     }
     Ok(())
 }

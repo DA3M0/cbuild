@@ -17,7 +17,11 @@ pub struct Toolchain {
     pub cc: PathBuf,
     pub cxx: PathBuf,
     pub ar: PathBuf,
+    /// Used to pick MSVC-specific flag handling (Step 9); GNU/Clang today.
+    #[allow(dead_code)]
     pub family: Family,
+    /// Captured for build fingerprints once toolchain changes force rebuilds.
+    #[allow(dead_code)]
     pub version: String,
 }
 
@@ -72,9 +76,10 @@ impl Toolchain {
         defines: &[String],
         source: &std::path::Path,
         obj: &std::path::Path,
+        dep_file: &std::path::Path,
     ) -> Vec<String> {
         let mut args = Vec::new();
-        let mut push_unique = |args: &mut Vec<String>, flag: String| {
+        let push_unique = |args: &mut Vec<String>, flag: String| {
             if !args.contains(&flag) {
                 args.push(flag);
             }
@@ -94,6 +99,9 @@ impl Toolchain {
         for define in defines {
             args.push(format!("-D{define}"));
         }
+        args.push("-MMD".to_owned());
+        args.push("-MF".to_owned());
+        args.push(dep_file.display().to_string());
         args.push("-c".to_owned());
         args.push(source.display().to_string());
         args.push("-o".to_owned());

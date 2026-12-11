@@ -32,6 +32,8 @@ pub enum ConfigError {
     EmptyOutputs(String),
     #[error("`default_target` is `{0}` but no such target exists")]
     UnknownDefaultTarget(String),
+    #[error("target `{0}`: `abi-version` is only valid on `shared` targets")]
+    InvalidAbiVersion(String),
     #[error("no targets are defined")]
     NoTargets,
 }
@@ -117,6 +119,9 @@ fn validate(resolved: &Resolved) -> Result<()> {
             TargetDef::Executable(t) | TargetDef::Static(t) | TargetDef::Shared(t) => {
                 if t.sources.is_empty() {
                     return Err(ConfigError::EmptySources(name.clone()).into());
+                }
+                if t.abi_version.is_some() && !matches!(def, TargetDef::Shared(_)) {
+                    return Err(ConfigError::InvalidAbiVersion(name.clone()).into());
                 }
             }
             TargetDef::Interface(_) => {}

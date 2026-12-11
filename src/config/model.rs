@@ -186,6 +186,10 @@ pub struct CompileTarget {
     pub warnings: WarningLevel,
     #[serde(default)]
     pub test: bool,
+    /// ABI version suffix for shared libraries (e.g. "1" produces
+    /// lib<name>.so.1 with soname lib<name>.so.1 and a dev symlink).
+    #[serde(default)]
+    pub abi_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

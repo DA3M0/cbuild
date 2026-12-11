@@ -504,7 +504,7 @@ sources = ["src/**.cpp"]
     fn parallel_build_many_units() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let mut manifest = String::from(
+        let manifest = String::from(
             r#"
 [project]
 name = "demo"

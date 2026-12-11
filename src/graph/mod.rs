@@ -180,8 +180,7 @@ pub fn plan(
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
                 args.extend(links.iter().cloned());
                 if has_shared {
-                    let abs = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-                    args.push(format!("-Wl,-rpath,{}", abs.join(&build_dir).display()));
+                    args.push("-Wl,-rpath,$ORIGIN".to_owned());
                 }
                 args.push("-o".to_owned());
                 args.push(output.display().to_string());
@@ -215,14 +214,22 @@ pub fn plan(
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
-            TargetDef::Shared(_) => {
-                let output = build_dir.join(format!("lib{name}.so"));
+            TargetDef::Shared(t) => {
+                let (filename, soname) = match &t.abi_version {
+                    Some(abi) => (format!("lib{name}.so.{abi}"), format!("lib{name}.so.{abi}")),
+                    None => (format!("lib{name}.so"), format!("lib{name}.so")),
+                };
+                let output = build_dir.join(&filename);
                 let mut args: Vec<String> =
                     compile_nodes.iter().map(|&i| node_output(&nodes[i])).collect();
                 args.push("-shared".to_owned());
+                args.push(format!("-Wl,-soname,{soname}"));
                 args.extend(profile.link_flags.iter().cloned());
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
                 args.extend(links.iter().cloned());
+                if has_shared {
+                    args.push("-Wl,-rpath,$ORIGIN".to_owned());
+                }
                 args.push("-o".to_owned());
                 args.push(output.display().to_string());
                 let mut deps = compile_nodes;
@@ -237,7 +244,32 @@ pub fn plan(
                     source: None,
                     dep_file: None,
                 });
-                final_node.insert(name.as_str(), nodes.len() - 1);
+                let link_idx = nodes.len() - 1;
+
+                if t.abi_version.is_some() {
+                    // Dev symlink lib<name>.so -> versioned soname file.
+                    let symlink = build_dir.join(format!("lib{name}.so"));
+                    let ln = crate::util::find_in_path("ln")
+                        .context("`ln` not found (required for abi-versioned shared libraries)")?;
+                    let args = vec![
+                        "-sf".to_owned(),
+                        filename,
+                        symlink.display().to_string(),
+                    ];
+                    nodes.push(Node {
+                        label: format!("LN {}", symlink.display()),
+                        key: fingerprint::key_for(&ln, &args),
+                        program: ln,
+                        args,
+                        deps: vec![link_idx],
+                        output: Some(symlink),
+                        source: None,
+                        dep_file: None,
+                    });
+                    final_node.insert(name.as_str(), nodes.len() - 1);
+                } else {
+                    final_node.insert(name.as_str(), link_idx);
+                }
             }
             TargetDef::Interface(_) => {
                 // Header-only: nothing to build; includes/defines already propagated.
@@ -246,10 +278,13 @@ pub fn plan(
         }
     }
 
-    let output = match config.target[target_name] {
+    let output = match &config.target[target_name] {
         TargetDef::Executable(_) => build_dir.join(target_name),
         TargetDef::Static(_) => build_dir.join(format!("lib{target_name}.a")),
-        TargetDef::Shared(_) => build_dir.join(format!("lib{target_name}.so")),
+        TargetDef::Shared(t) => match &t.abi_version {
+            Some(abi) => build_dir.join(format!("lib{target_name}.so.{abi}")),
+            None => build_dir.join(format!("lib{target_name}.so")),
+        },
         _ => unreachable!(),
     };
 
@@ -523,5 +558,80 @@ defines = ["BASE=1"]
 
         let sources = expand_sources(dir.path(), &["src/main.cpp".to_owned()]).unwrap();
         assert_eq!(sources, [PathBuf::from("src/main.cpp")]);
+    }
+
+    #[test]
+    fn shared_soname_and_origin_rpath() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["core"]
+
+[target.core]
+type = "shared"
+abi-version = "2"
+sources = ["lib/**.cpp"]
+"#,
+        );
+        write(root, "src/main.cpp", "");
+        write(root, "lib/core.cpp", "");
+
+        let resolved = config::load(root).unwrap();
+        let tc = Toolchain::detect(&resolved.config.toolchain).unwrap();
+        let profile = resolved.profiles["debug"].clone();
+        let plan = plan(&resolved, dir.path(), "debug", &profile, &tc, "app").unwrap();
+
+        let so = plan
+            .nodes
+            .iter()
+            .find(|n| n.label.contains("SO "))
+            .unwrap();
+        assert!(
+            so.args.contains(&"-Wl,-soname,libcore.so.2".to_owned()),
+            "args: {:?}",
+            so.args
+        );
+        assert!(
+            so.args.iter().any(|a| a.ends_with("libcore.so.2")),
+            "args: {:?}",
+            so.args
+        );
+
+        let exe = plan.nodes.last().unwrap();
+        assert!(
+            exe.args.contains(&"-Wl,-rpath,$ORIGIN".to_owned()),
+            "args: {:?}",
+            exe.args
+        );
+        assert!(
+            !exe.args.iter().any(|a| a.starts_with("-Wl,-rpath,/")),
+            "rpath must be $ORIGIN, not absolute: {:?}",
+            exe.args
+        );
+    }
+
+    #[test]
+    fn abi_version_rejected_on_static() {
+        let text = r#"
+[project]
+name = "demo"
+
+[target.lib]
+type = "static"
+abi-version = "1"
+sources = ["lib.cpp"]
+"#;
+        let err = crate::config::parse(text).unwrap_err().to_string();
+        assert!(err.contains("`abi-version` is only valid on `shared`"), "got: {err}");
     }
 }

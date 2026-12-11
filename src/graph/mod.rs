@@ -446,26 +446,40 @@ fn dedup(values: Vec<String>) -> Vec<String> {
 }
 
 /// Expand source patterns (relative to `root`) into a sorted, deduplicated
-/// list of project-relative paths.
+/// list of project-relative paths. Patterns prefixed with `!` are
+/// exclusions applied after all includes have matched.
 pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     collect_files(root, root, &mut files);
 
-    let mut matchers = Vec::new();
-    for pattern in patterns {
+    let build_matcher = |pattern: &str| -> Result<_> {
         let rewritten = rewrite_recursive(pattern);
-        let glob = GlobBuilder::new(&rewritten)
+        Ok(GlobBuilder::new(&rewritten)
             .literal_separator(true)
             .build()
             .with_context(|| format!("invalid glob pattern `{pattern}`"))?
-            .compile_matcher();
-        matchers.push(glob);
+            .compile_matcher())
+    };
+
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for pattern in patterns {
+        if let Some(rest) = pattern.strip_prefix('!') {
+            excludes.push(build_matcher(rest)?);
+        } else {
+            includes.push(build_matcher(pattern)?);
+        }
+    }
+    if includes.is_empty() {
+        bail!("no source include patterns (only exclusions given)");
     }
 
     let mut matched = BTreeSet::new();
     for file in files {
         let rel = file.strip_prefix(root).unwrap();
-        if matchers.iter().any(|m| m.is_match(rel)) {
+        if includes.iter().any(|m| m.is_match(rel))
+            && !excludes.iter().any(|m| m.is_match(rel))
+        {
             matched.insert(rel.to_owned());
         }
     }
@@ -789,5 +803,38 @@ includes = ["gen"]
         );
         // compile units depend on the generation node
         assert!(app_compile.deps.contains(&gen_idx));
+    }
+
+    #[test]
+    fn expand_sources_supports_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/main.cpp", "");
+        write(dir.path(), "src/fmt.cc", "");
+        write(dir.path(), "src/gen/keep.cc", "");
+
+        let sources =
+            expand_sources(dir.path(), &["src/**.cc", "!src/fmt.cc"].map(String::from)).unwrap();
+        assert_eq!(
+            sources,
+            [PathBuf::from("src/gen/keep.cc")]
+        );
+
+        // directory-level exclusions
+        let sources = expand_sources(
+            dir.path(),
+            &["src/**", "!src/fmt.cc", "!src/gen/**"].map(String::from),
+        )
+        .unwrap();
+        assert_eq!(sources, [PathBuf::from("src/main.cpp")]);
+    }
+
+    #[test]
+    fn exclusion_only_pattern_list_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/main.cpp", "");
+        let err = expand_sources(dir.path(), &["!src/**".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no source include patterns"), "got: {err}");
     }
 }

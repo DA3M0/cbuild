@@ -1,3 +1,4 @@
+//! Compiler-driven header dependency discovery (`.d` file parsing).
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};

@@ -1,3 +1,5 @@
+//! Manifest loading and validation: TOML → typed model → checked,
+//! profile-merged `Resolved` ready for graph planning.
 #![allow(dead_code)]
 
 mod model;
@@ -57,6 +59,7 @@ impl Resolved {
     }
 }
 
+/// Load, parse, and validate `cbuild.toml` under `root`.
 pub fn load(root: &Path) -> Result<Resolved> {
     let manifest = root.join(MANIFEST_NAME);
     let text = std::fs::read_to_string(&manifest)
@@ -64,6 +67,7 @@ pub fn load(root: &Path) -> Result<Resolved> {
     parse(&text).with_context(|| format!("failed to parse {}", manifest.display()))
 }
 
+/// Parse manifest text and run all validation. Exposed for tests.
 pub fn parse(text: &str) -> Result<Resolved> {
     let config: Config = toml::from_str(text)?;
     let profiles = builtin_profiles(&config);
@@ -144,11 +148,10 @@ fn validate(resolved: &Resolved) -> Result<()> {
         }
     }
 
-    if let Some(default_target) = &config.project.default_target {
-        if !config.target.contains_key(default_target) {
+    if let Some(default_target) = &config.project.default_target
+        && !config.target.contains_key(default_target) {
             return Err(ConfigError::UnknownDefaultTarget(default_target.clone()).into());
         }
-    }
 
     detect_cycles(&config.target)?;
 

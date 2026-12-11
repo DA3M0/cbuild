@@ -1,10 +1,20 @@
-use std::path::PathBuf;
+//! Compiler toolchain detection and command assembly (gcc/clang).
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 
 use crate::config::{Toolchain as ToolchainConfig, WarningLevel};
 use crate::util::find_in_path;
+
+/// Everything a compile command needs besides the source/object paths.
+pub struct CompileInputs<'a> {
+    pub std_flag: Option<&'a str>,
+    pub profile_flags: &'a [String],
+    pub warning_level: WarningLevel,
+    pub includes: &'a [String],
+    pub defines: &'a [String],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -68,35 +78,26 @@ impl Toolchain {
     }
 
     /// Assemble the compile command arguments for one source file.
-    pub fn compile_args(
-        std_flag: Option<&str>,
-        profile_flags: &[String],
-        warning_level: WarningLevel,
-        includes: &[String],
-        defines: &[String],
-        source: &std::path::Path,
-        obj: &std::path::Path,
-        dep_file: &std::path::Path,
-    ) -> Vec<String> {
+    pub fn compile_args(inputs: &CompileInputs, source: &Path, obj: &Path, dep_file: &Path) -> Vec<String> {
         let mut args = Vec::new();
         let push_unique = |args: &mut Vec<String>, flag: String| {
             if !args.contains(&flag) {
                 args.push(flag);
             }
         };
-        if let Some(flag) = std_flag {
+        if let Some(flag) = inputs.std_flag {
             push_unique(&mut args, flag.to_owned());
         }
-        for flag in profile_flags {
+        for flag in inputs.profile_flags {
             push_unique(&mut args, flag.clone());
         }
-        for flag in Self::warning_flags(warning_level) {
+        for flag in Self::warning_flags(inputs.warning_level) {
             push_unique(&mut args, flag.to_string());
         }
-        for include in includes {
+        for include in inputs.includes {
             args.push(format!("-I{include}"));
         }
-        for define in defines {
+        for define in inputs.defines {
             args.push(format!("-D{define}"));
         }
         args.push("-MMD".to_owned());
@@ -116,7 +117,7 @@ fn pick(
 ) -> Option<PathBuf> {
     match explicit {
         Some(name) => find_in_path(&name),
-        None => fallbacks.into_iter().find_map(|name| find_in_path(name)),
+        None => fallbacks.into_iter().find_map(find_in_path),
     }
 }
 

@@ -1,3 +1,4 @@
+//! Command-line surface: argument definitions for every subcommand.
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]

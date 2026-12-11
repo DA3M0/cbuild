@@ -1,3 +1,4 @@
+//! Persistent per-node build state (fingerprints) backed by redb.
 use std::path::Path;
 
 use anyhow::{Context, Result};

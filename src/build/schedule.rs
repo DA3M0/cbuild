@@ -1,3 +1,5 @@
+//! Parallel DAG scheduler: ready-queue workers, fingerprint-driven
+//! skipping, temp-file artifact installs, and cancellation semantics.
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,12 +75,19 @@ pub fn run_dag(
         indegree: Mutex::new(indegree),
     });
 
+    let ctx = Ctx {
+        root,
+        plan,
+        state,
+        verbose,
+        cancel,
+    };
     std::thread::scope(|scope| {
         let dependents_ref = &dependents;
+        let ctx_ref = &ctx;
         for _ in 0..jobs {
             let shared = &shared;
-            scope
-                .spawn(move || worker(root, plan, state, verbose, cancel, shared, &dependents_ref));
+            scope.spawn(move || worker(ctx_ref, shared, dependents_ref));
         }
 
         // Wait for completion or an early stop.
@@ -102,15 +111,16 @@ pub fn run_dag(
     Ok(summary)
 }
 
-fn worker(
-    root: &Path,
-    plan: &Plan,
-    state: &State,
+/// Read-only context shared by every worker.
+struct Ctx<'a> {
+    root: &'a Path,
+    plan: &'a Plan,
+    state: &'a State,
     verbose: bool,
-    cancel: &AtomicBool,
-    shared: &Shared,
-    dependents: &[Vec<usize>],
-) {
+    cancel: &'a AtomicBool,
+}
+
+fn worker(ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) {
     loop {
         // Claim a ready node, or exit.
         let idx = {
@@ -122,7 +132,7 @@ fn worker(
                 if *shared.remaining.lock().unwrap() == 0 {
                     break None;
                 }
-                if shared.stop_requested(cancel) {
+                if shared.stop_requested(ctx.cancel) {
                     break None;
                 }
                 queue = shared.cv.wait(queue).unwrap();
@@ -130,7 +140,7 @@ fn worker(
         };
         let Some(idx) = idx else { return };
 
-        if let Err(err) = process(idx, root, plan, state, verbose, cancel, shared, dependents) {
+        if let Err(err) = process(idx, ctx, shared, dependents) {
             let mut failure = shared.failure.lock().unwrap();
             if failure.is_none() {
                 *failure = Some(err.to_string());
@@ -141,18 +151,10 @@ fn worker(
     }
 }
 
-fn process(
-    idx: usize,
-    root: &Path,
-    plan: &Plan,
-    state: &State,
-    verbose: bool,
-    cancel: &AtomicBool,
-    shared: &Shared,
-    dependents: &[Vec<usize>],
-) -> Result<()> {
-    let node = &plan.nodes[idx];
-    let entry = state.get(&node.key)?;
+fn process(idx: usize, ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) -> Result<()> {
+    let root = ctx.root;
+    let node = &ctx.plan.nodes[idx];
+    let entry = ctx.state.get(&node.key)?;
     let input_hashes: Vec<String> = {
         let fingerprints = shared.fingerprints.lock().unwrap();
         node.deps
@@ -185,27 +187,26 @@ fn process(
         }
     };
 
-    if let (Some(effective), Some(entry)) = (&effective, &entry) {
-        if *effective == entry.input_hash {
+    if let (Some(effective), Some(entry)) = (&effective, &entry)
+        && *effective == entry.input_hash {
             shared.fingerprints.lock().unwrap()[idx] = Some(entry.input_hash.clone());
             shared.counters.lock().unwrap().reused += 1;
             finish(idx, shared, dependents);
             return Ok(());
         }
-    }
 
     // Stop before starting new work if a failure or cancellation is pending.
-    if shared.stop_requested(cancel) {
+    if shared.stop_requested(ctx.cancel) {
         return Ok(());
     }
 
-    run_node(node, root, verbose)?;
+    run_node(node, root, ctx.verbose)?;
 
     let hash = if !node.input_files.is_empty() {
         let hash =
             graph::fingerprint::files_input_hash(root, &node.key, &node.input_files, &input_hashes)
                 .expect("inputs just hashed before running");
-        state.put(
+        ctx.state.put(
             &node.key,
             &crate::state::Entry {
                 input_hash: hash.clone(),
@@ -224,7 +225,7 @@ fn process(
                 let hash =
                     graph::fingerprint::compile_input_hash(root, &node.key, source, &dep_files)
                         .expect("source just compiled");
-                state.put(
+                ctx.state.put(
                     &node.key,
                     &crate::state::Entry {
                         input_hash: hash.clone(),
@@ -235,7 +236,7 @@ fn process(
             }
             _ => {
                 let hash = graph::fingerprint::aggregate_input_hash(&node.key, &input_hashes);
-                state.put(
+                ctx.state.put(
                     &node.key,
                     &crate::state::Entry {
                         input_hash: hash.clone(),

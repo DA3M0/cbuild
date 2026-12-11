@@ -1,3 +1,5 @@
+//! Typed view of `cbuild.toml`. Field names follow the TOML spelling
+//! (kebab-case); unknown keys are rejected to catch typos.
 use std::collections::BTreeMap;
 
 use serde::Deserialize;

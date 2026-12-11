@@ -1,3 +1,5 @@
+//! Content hashes that decide what to rebuild: node identity keys and
+//! per-node input hashes over sources, headers, and command lines.
 use std::path::{Path, PathBuf};
 
 /// Stable identity of a node: hash of program + full argument list, salted

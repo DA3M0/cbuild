@@ -1,3 +1,5 @@
+//! Raw process execution for a single job, with output captured and
+//! emitted atomically so parallel jobs never interleave on the terminal.
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;

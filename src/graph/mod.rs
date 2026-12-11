@@ -1,3 +1,6 @@
+//! Build-graph planning: expands the target closure into a topologically
+//! ordered DAG of compile/archive/link/generation nodes with all flags
+//! fully resolved. This is where target semantics live.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -7,7 +10,7 @@ use globset::GlobBuilder;
 pub mod fingerprint;
 
 use crate::config::{self, Config, Profile, Resolved, TargetDef};
-use crate::toolchain::Toolchain;
+use crate::toolchain::{CompileInputs, Toolchain};
 
 /// A fully expanded, topologically ordered build plan.
 pub struct Plan {
@@ -40,6 +43,7 @@ pub struct Node {
     pub output_files: Vec<PathBuf>,
 }
 
+/// Expand the target closure into a fully resolved, dependency-first plan.
 pub fn plan(
     resolved: &Resolved,
     root: &Path,
@@ -210,11 +214,13 @@ pub fn plan(
                 unit_defines.extend(profile.defines.iter().cloned());
 
                 let args = Toolchain::compile_args(
-                    std_flag,
-                    &flags,
-                    warnings,
-                    &dedup(unit_includes),
-                    &dedup(unit_defines),
+                    &CompileInputs {
+                        std_flag,
+                        profile_flags: &flags,
+                        warning_level: warnings,
+                        includes: &dedup(unit_includes),
+                        defines: &dedup(unit_defines),
+                    },
                     source,
                     &obj,
                     &obj.with_extension("d"),
@@ -450,7 +456,7 @@ fn dedup(values: Vec<String>) -> Vec<String> {
 /// exclusions applied after all includes have matched.
 pub fn expand_sources(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    collect_files(root, root, &mut files);
+    collect_files(root, &mut files);
 
     let build_matcher = |pattern: &str| -> Result<_> {
         let rewritten = rewrite_recursive(pattern);
@@ -496,7 +502,7 @@ fn rewrite_recursive(pattern: &str) -> String {
     }
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -508,7 +514,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         if path.is_dir() {
-            collect_files(root, &path, out);
+            collect_files(&path, out);
         } else if path.is_file() {
             out.push(path);
         }

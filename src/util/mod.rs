@@ -1,3 +1,4 @@
+//! Small shared helpers.
 use std::path::{Path, PathBuf};
 
 /// Find an executable on PATH. A `program` containing a separator is treated

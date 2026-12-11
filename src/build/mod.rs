@@ -1,3 +1,5 @@
+//! Build orchestration: resolves configuration into a `graph::Plan` and
+//! drives execution; also hosts the `test`/`compiledb`/`clean` commands.
 use std::path::Path;
 use std::process::Command;
 
@@ -14,6 +16,7 @@ pub struct BuildSummary {
     pub reused: usize,
 }
 
+/// Build one target: plan the DAG, run it, update fingerprint state.
 pub fn cmd_build(
     root: &Path,
     target_arg: Option<&str>,
@@ -52,12 +55,11 @@ pub fn cmd_build(
             .with_context(|| format!("failed to create {}", dir.display()))?;
     }
     for node in &plan.nodes {
-        if let Some(output) = &node.output {
-            if let Some(parent) = output.parent() {
+        if let Some(output) = &node.output
+            && let Some(parent) = output.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create {}", parent.display()))?;
             }
-        }
     }
 
     let state_dir = root.join("build").join(profile_name).join(".cbuild");
@@ -73,6 +75,7 @@ pub fn cmd_build(
     Ok(summary)
 }
 
+/// Build and run an executable target, forwarding arguments after `--`.
 pub fn cmd_run(
     root: &Path,
     target_arg: Option<&str>,
@@ -840,6 +843,7 @@ pub struct TestSummary {
     pub failed: usize,
 }
 
+/// Build and run every executable target marked `test = true`.
 pub fn cmd_test(
     root: &Path,
     profile_name: &str,
@@ -904,6 +908,7 @@ pub fn cmd_test(
     Ok(TestSummary { passed, failed })
 }
 
+/// Write `compile_commands.json` covering every compile target.
 pub fn cmd_compiledb(root: &Path, profile_name: &str) -> Result<()> {
     let resolved = config::load(root)?;
     let profile = resolve_profile(&resolved, profile_name)?.clone();
@@ -924,8 +929,8 @@ pub fn cmd_compiledb(root: &Path, profile_name: &str) -> Result<()> {
         match graph::plan(&resolved, root, profile_name, &profile, &tc, name) {
             Ok(plan) => {
                 for node in &plan.nodes {
-                    if let Some(source) = &node.source {
-                        if seen_keys.insert(node.key.clone()) {
+                    if let Some(source) = &node.source
+                        && seen_keys.insert(node.key.clone()) {
                             let mut arguments = vec![node.program.display().to_string()];
                             arguments.extend(node.args.iter().cloned());
                             entries.push(serde_json::json!({
@@ -934,7 +939,6 @@ pub fn cmd_compiledb(root: &Path, profile_name: &str) -> Result<()> {
                                 "file": source.display().to_string(),
                             }));
                         }
-                    }
                 }
             }
             Err(err) => {
@@ -959,6 +963,7 @@ pub fn cmd_compiledb(root: &Path, profile_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remove build outputs for one profile, or all of them with `all`.
 pub fn cmd_clean(root: &Path, profile_name: &str, all: bool) -> Result<()> {
     let target = if all {
         root.join("build")

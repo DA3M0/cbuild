@@ -1,3 +1,5 @@
+//! cbuild: a declarative, package-manager-free build system for C/C++ on Linux.
+
 mod build;
 mod cli;
 mod config;

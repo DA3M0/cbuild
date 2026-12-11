@@ -46,10 +46,24 @@ pub enum Command {
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
     },
-    /// Build and run all targets marked test = true
-    Test,
+    /// Build and run all executable targets marked test = true
+    Test {
+        /// Build profile used for the test targets
+        #[arg(short, long, default_value = "debug")]
+        profile: String,
+        /// Print full commands instead of short labels
+        #[arg(short, long)]
+        verbose: bool,
+        /// Number of parallel jobs (defaults to CPU count)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+    },
     /// Generate compile_commands.json for editor tooling
-    Compiledb,
+    Compiledb {
+        /// Profile whose flags end up in the database
+        #[arg(short, long, default_value = "debug")]
+        profile: String,
+    },
     /// Print the target dependency graph
     Graph {
         /// Emit a Graphviz DOT graph instead of plain text
@@ -58,7 +72,10 @@ pub enum Command {
     },
     /// Remove build outputs
     Clean {
-        /// Remove all profiles, not just the active one
+        /// Which profile directory to remove
+        #[arg(short, long, default_value = "debug")]
+        profile: String,
+        /// Remove the whole build directory, all profiles included
         #[arg(long)]
         all: bool,
     },

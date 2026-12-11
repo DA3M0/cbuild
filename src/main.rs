@@ -70,10 +70,26 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             jobs_value(jobs),
             cancelled,
         ),
-        Command::Test => bail!("`cbuild test` is not implemented yet (Step 6)"),
-        Command::Compiledb => bail!("`cbuild compiledb` is not implemented yet (Step 6)"),
+        Command::Test {
+            profile,
+            verbose,
+            jobs,
+        } => {
+            let summary = build::cmd_test(
+                Path::new("."),
+                &profile,
+                verbose,
+                jobs_value(jobs),
+                cancelled,
+            )?;
+            if summary.failed > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Compiledb { profile } => build::cmd_compiledb(Path::new("."), &profile),
         Command::Graph { dot } => build::cmd_graph(Path::new("."), dot),
-        Command::Clean { .. } => bail!("`cbuild clean` is not implemented yet (Step 6)"),
+        Command::Clean { profile, all } => build::cmd_clean(Path::new("."), &profile, all),
     }
 }
 

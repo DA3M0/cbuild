@@ -548,4 +548,276 @@ includes = ["include"]
         let output = Command::new(root.join("build/debug/app")).output().unwrap();
         assert!(output.status.success());
     }
+
+    #[test]
+    fn compiledb_covers_all_targets_with_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[profile.debug]
+cxx-standard = "c++20"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["core"]
+
+[target.core]
+type = "static"
+sources = ["lib/**.cpp"]
+"#,
+        );
+        write(root, "src/main.cpp", "");
+        write(root, "lib/core.cpp", "");
+
+        cmd_compiledb(root, "debug").unwrap();
+        let text = fs::read_to_string(root.join("compile_commands.json")).unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let main = entries
+            .iter()
+            .find(|e| e["file"] == "src/main.cpp")
+            .unwrap();
+        assert_eq!(main["arguments"][0].as_str().unwrap(), "/usr/bin/c++");
+        assert!(main["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str() == Some("-std=c++20")));
+        let directory = main["directory"].as_str().unwrap();
+        assert!(directory.starts_with('/'), "directory must be absolute");
+
+        // sorted by file
+        let files: Vec<&str> = entries
+            .iter()
+            .map(|e| e["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, ["lib/core.cpp", "src/main.cpp"]);
+    }
+
+    #[test]
+    fn test_command_runs_test_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+
+[target.ok_test]
+type = "executable"
+sources = ["ok/**.cpp"]
+test = true
+
+[target.nontest]
+type = "executable"
+sources = ["plain/**.cpp"]
+"#,
+        );
+        write(root, "ok/pass.cpp", "int main() { return 0; }\n");
+        write(root, "plain/plain.cpp", "int main() { return 0; }\n");
+
+        let summary = cmd_test(root, "debug", false, 4, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!((summary.passed, summary.failed), (1, 0));
+    }
+
+    #[test]
+    fn test_command_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+
+[target.bad_test]
+type = "executable"
+sources = ["bad/**.cpp"]
+test = true
+"#,
+        );
+        write(root, "bad/fail.cpp", "int main() { return 3; }\n");
+
+        let summary = cmd_test(root, "debug", false, 4, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!((summary.passed, summary.failed), (0, 1));
+    }
+
+    #[test]
+    fn clean_removes_profile_and_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "cbuild.toml",
+            r#"
+[project]
+name = "demo"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+"#,
+        );
+        write(root, "src/main.cpp", "int main() { return 0; }\n");
+        build(root, None, "debug").unwrap();
+        assert!(root.join("build/debug/app").is_file());
+
+        cmd_clean(root, "debug", false).unwrap();
+        assert!(!root.join("build/debug").exists());
+
+        build(root, None, "release").unwrap();
+        assert!(root.join("build/release/app").is_file());
+        cmd_clean(root, "debug", true).unwrap();
+        assert!(!root.join("build").exists());
+    }
+
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestSummary {
+    pub passed: usize,
+    pub failed: usize,
+}
+
+pub fn cmd_test(
+    root: &Path,
+    profile_name: &str,
+    verbose: bool,
+    jobs: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<TestSummary> {
+    let resolved = config::load(root)?;
+    resolve_profile(&resolved, profile_name)?;
+
+    let test_targets: Vec<String> = resolved
+        .config
+        .target
+        .iter()
+        .filter(|(_, def)| def.test())
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    let mut runnable = Vec::new();
+    for name in &test_targets {
+        let def = &resolved.config.target[name];
+        if matches!(def, TargetDef::Executable(_)) {
+            runnable.push(name.clone());
+        } else {
+            eprintln!(
+                "warning: ignoring test target `{name}` (only executable targets can run as tests)"
+            );
+        }
+    }
+    if runnable.is_empty() {
+        println!("no test targets (mark targets with `test = true`)");
+        return Ok(TestSummary { passed: 0, failed: 0 });
+    }
+
+    let mut passed = 0;
+    let mut failed = 0;
+    for name in &runnable {
+        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel)?;
+        let binary = root.join("build").join(profile_name).join(name);
+        println!("     Running `{name}`");
+        let status = Command::new(&binary)
+            .current_dir(root)
+            .status()
+            .with_context(|| format!("failed to run {}", binary.display()))?;
+        if status.success() {
+            println!("test `{name}` ... ok");
+            passed += 1;
+        } else {
+            println!("test `{name}` ... FAILED ({status})");
+            failed += 1;
+        }
+    }
+
+    if failed == 0 {
+        println!("test result: ok. {passed} passed");
+    } else {
+        println!("test result: FAILED. {passed} passed; {failed} failed");
+    }
+    Ok(TestSummary { passed, failed })
+}
+
+pub fn cmd_compiledb(root: &Path, profile_name: &str) -> Result<()> {
+    let resolved = config::load(root)?;
+    let profile = resolve_profile(&resolved, profile_name)?.clone();
+    let tc = crate::toolchain::Toolchain::detect(&resolved.config.toolchain)
+        .context("toolchain detection failed")?;
+    let directory = root
+        .canonicalize()
+        .unwrap_or_else(|_| root.to_owned())
+        .display()
+        .to_string();
+
+    let mut entries = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for name in resolved.config.target.keys() {
+        if resolved.config.target[name].compile().is_none() {
+            continue;
+        }
+        match graph::plan(&resolved, root, profile_name, &profile, &tc, name) {
+            Ok(plan) => {
+                for node in &plan.nodes {
+                    if let Some(source) = &node.source {
+                        if seen_keys.insert(node.key.clone()) {
+                            let mut arguments = vec![node.program.display().to_string()];
+                            arguments.extend(node.args.iter().cloned());
+                            entries.push(serde_json::json!({
+                                "directory": directory,
+                                "arguments": arguments,
+                                "file": source.display().to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: skipping `{name}` in compile_commands.json: {err}");
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a["file"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["file"].as_str().unwrap_or_default())
+    });
+
+    let out = root.join("compile_commands.json");
+    let file = std::fs::File::create(&out)
+        .with_context(|| format!("failed to create {}", out.display()))?;
+    serde_json::to_writer_pretty(file, &entries).context("failed to write compile_commands.json")?;
+    println!("Wrote {} ({} entries)", out.display(), entries.len());
+    Ok(())
+}
+
+pub fn cmd_clean(root: &Path, profile_name: &str, all: bool) -> Result<()> {
+    let target = if all {
+        root.join("build")
+    } else {
+        root.join("build").join(profile_name)
+    };
+    if target.exists() {
+        std::fs::remove_dir_all(&target)
+            .with_context(|| format!("failed to remove {}", target.display()))?;
+        println!("Cleaned {}", target.display());
+    } else {
+        println!("Nothing to clean ({})", target.display());
+    }
+    Ok(())
 }

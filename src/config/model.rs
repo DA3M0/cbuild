@@ -184,7 +184,7 @@ impl TargetDef {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CompileTarget {
     #[serde(default)]
@@ -205,6 +205,61 @@ pub struct CompileTarget {
     /// lib<name>.so.1 with soname lib<name>.so.1 and a dev symlink).
     #[serde(default)]
     pub abi_version: Option<String>,
+    /// Language standard override; wins over the profile's setting.
+    #[serde(default)]
+    pub c_standard: Option<CStandard>,
+    #[serde(default)]
+    pub cxx_standard: Option<CxxStandard>,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
+    /// Library search paths, emitted as `-L` before `links`.
+    #[serde(default)]
+    pub link_dirs: Vec<String>,
+    /// Per-profile overrides, applied only when that profile is built.
+    #[serde(default)]
+    pub profile: BTreeMap<String, ProfileOverride>,
+    /// Per-source-file overrides (vendored code, hot spots).
+    #[serde(default)]
+    pub overrides: Vec<SourceOverride>,
+}
+
+/// Profile-scoped additions for one target; appended after the profile's
+/// own values, never replacing them.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ProfileOverride {
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub c_standard: Option<CStandard>,
+    #[serde(default)]
+    pub cxx_standard: Option<CxxStandard>,
+}
+
+/// Per-source overrides: glob-matched compile units get extra flags/defines
+/// and optionally a different warnings level / language standard.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SourceOverride {
+    /// Glob patterns (supports `!` exclusions) matched against the
+    /// project-relative source path.
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub warnings: Option<WarningLevel>,
+    #[serde(default)]
+    pub c_standard: Option<CStandard>,
+    #[serde(default)]
+    pub cxx_standard: Option<CxxStandard>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

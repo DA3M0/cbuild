@@ -102,6 +102,7 @@ fn merge_target(
                 abi_version,
                 warnings,
                 test,
+                ..Default::default()
             });
         }
 
@@ -192,6 +193,7 @@ fn create_target_from_inferred(inferred: &InferredTarget) -> crate::config::Targ
         abi_version: None,
         warnings: WarningLevel::Basic,
         test: false,
+        ..Default::default()
     };
 
     match inferred.target_type {
@@ -207,6 +209,7 @@ fn create_target_from_inferred(inferred: &InferredTarget) -> crate::config::Targ
             abi_version: None,
             warnings: WarningLevel::Basic,
             test: false,
+            ..Default::default()
         }),
     }
 }
@@ -348,6 +351,22 @@ pub fn run_init(
     Ok(())
 }
 
+/// Map a CMake C++ standard value ("20", "c++20", "17") to CxxStandard.
+fn parse_cxx_standard(std: &str) -> Option<crate::config::CxxStandard> {
+    use crate::config::CxxStandard;
+    let digits = std.trim_start_matches("c++");
+    Some(match digits {
+        "98" => CxxStandard::Cxx98,
+        "11" => CxxStandard::Cxx11,
+        "14" => CxxStandard::Cxx14,
+        "17" => CxxStandard::Cxx17,
+        "20" => CxxStandard::Cxx20,
+        "23" => CxxStandard::Cxx23,
+        "26" => CxxStandard::Cxx26,
+        _ => return None,
+    })
+}
+
 /// Convert CMake project to cbuild config
 fn convert_cmake_to_config(
     cmake: crate::cmake::CMakeProject,
@@ -411,6 +430,9 @@ fn convert_cmake_to_config(
             .collect();
 
         let compile_target = CompileTarget {
+            flags: cmake_target.flags.clone(),
+            cxx_standard: cmake_target.cxx_standard.as_deref()
+                .and_then(|std| parse_cxx_standard(std)),
             sources,
             includes,
             defines,
@@ -419,6 +441,7 @@ fn convert_cmake_to_config(
             abi_version: None,
             warnings: WarningLevel::Basic,
             test: false,
+            ..Default::default()
         };
 
         let target_def = match cmake_target.target_type {
@@ -443,6 +466,7 @@ fn convert_cmake_to_config(
                     abi_version: None,
                     warnings: WarningLevel::Basic,
                     test: false,
+                    ..Default::default()
                 })
             }
             crate::cmake::CMakeTargetType::Unknown => continue,
@@ -569,6 +593,7 @@ fn convert_makefile_to_config(
             abi_version: None,
             warnings: WarningLevel::Basic,
             test: false,
+            ..Default::default()
         };
 
         let target_def = match target_type {

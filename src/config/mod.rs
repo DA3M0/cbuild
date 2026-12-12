@@ -12,8 +12,8 @@ use thiserror::Error;
 
 #[allow(unused_imports)]
 pub use model::{
-    CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, TargetDef, Toolchain,
-    WarningLevel,
+    CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, SourceOverride,
+    TargetDef, Toolchain, WarningLevel,
 };
 
 pub const MANIFEST_NAME: &str = "cbuild.toml";
@@ -36,6 +36,8 @@ pub enum ConfigError {
     EmptyOutputs(String),
     #[error("`default_target` is `{0}` but no such target exists")]
     UnknownDefaultTarget(String),
+    #[error("target `{0}`: profile override `{1}` references an unknown profile")]
+    UnknownProfileOverride(String, String),
     #[error("target `{0}`: `abi-version` is only valid on `shared` targets")]
     InvalidAbiVersion(String),
     #[error("no targets are defined")]
@@ -144,6 +146,22 @@ fn validate(resolved: &Resolved) -> Result<()> {
             };
             if matches!(dep_def, TargetDef::Executable(_)) {
                 return Err(ConfigError::InvalidDepKind(name.clone(), dep.clone()).into());
+            }
+        }
+    }
+
+    for (name, def) in &config.target {
+        let Some(compile) = def.compile() else { continue };
+        for po_name in compile.profile.keys() {
+            if po_name != "debug"
+                && po_name != "release"
+                && !config.profile.contains_key(po_name)
+            {
+                return Err(ConfigError::UnknownProfileOverride(
+                    name.clone(),
+                    po_name.clone(),
+                )
+                .into());
             }
         }
     }
@@ -423,5 +441,55 @@ mod tests {
         "#;
         let err = parse(text).unwrap_err().to_string();
         assert!(err.contains("line 2"), "got: {err}");
+    }
+
+    #[test]
+    fn target_level_schema_extras_parse() {
+        let text = r#"
+            [project]
+            name = "demo"
+
+            [target.lib]
+            type = "static"
+            sources = ["lib/**.cpp"]
+            cxx-standard = "c++20"
+            link-flags = ["-Wl,--version-script=lib.map"]
+            link-dirs = ["third_party/out"]
+
+            [target.lib.profile.release]
+            flags = ["-O3"]
+            defines = ["REL=1"]
+
+            [[target.lib.overrides]]
+            sources = ["third_party/foo/**.cpp", "!third_party/foo/skip/**"]
+            flags = ["-O0"]
+            defines = ["VENDORED=1"]
+            warnings = "none"
+        "#;
+        let resolved = parse(text).unwrap();
+        let lib = resolved.config.target["lib"].compile().unwrap();
+        assert_eq!(lib.cxx_standard, Some(CxxStandard::Cxx20));
+        assert_eq!(lib.link_flags, ["-Wl,--version-script=lib.map"]);
+        assert_eq!(lib.link_dirs, ["third_party/out"]);
+        assert_eq!(lib.profile["release"].flags, ["-O3"]);
+        assert_eq!(lib.overrides.len(), 1);
+        assert_eq!(lib.overrides[0].warnings, Some(WarningLevel::None));
+    }
+
+    #[test]
+    fn profile_override_unknown_profile_is_rejected() {
+        let text = r#"
+            [project]
+            name = "demo"
+
+            [target.lib]
+            type = "static"
+            sources = ["lib.cpp"]
+
+            [target.lib.profile.nightly]
+            flags = ["-O3"]
+        "#;
+        let err = parse(text).unwrap_err().to_string();
+        assert!(err.contains("unknown profile"), "got: {err}");
     }
 }

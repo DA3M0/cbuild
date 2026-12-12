@@ -139,6 +139,7 @@ pub fn plan(
             continue;
         }
 
+        let compile_t = def.compile();
         let (sources, warnings, own_includes, own_defines) = match def {
             TargetDef::Executable(t) | TargetDef::Static(t) | TargetDef::Shared(t) => {
                 let sources = expand_sources(root, &t.sources)
@@ -190,10 +191,44 @@ pub fn plan(
                 .filter_map(|dep| custom_nodes.get(dep.as_str()).copied())
                 .collect();
 
+            let compile_t = compile_t.with_context(|| {
+                format!("target `{name}`: custom targets cannot compile sources")
+            })?;
             let mut flags = profile.flags.clone();
+            flags.extend(compile_t.flags.iter().cloned());
+            let mut link_flags = profile.link_flags.clone();
+            link_flags.extend(compile_t.link_flags.iter().cloned());
+            // Per-profile target override, applied only for the active profile.
+            if let Some(po) = compile_t.profile.get(profile_name) {
+                flags.extend(po.flags.iter().cloned());
+                link_flags.extend(po.link_flags.iter().cloned());
+            }
             if is_shared {
                 flags.push("-fPIC".to_owned());
             }
+            // Per-source override matchers, built once per target.
+            let override_matchers: Vec<(globset::GlobMatcher, &crate::config::SourceOverride)> =
+                compile_t.overrides.iter().filter_map(|ov| {
+                    let include_globs: Vec<globset::GlobMatcher> = ov.sources.iter()
+                        .filter_map(|p| {
+                            GlobBuilder::new(&rewrite_recursive(p))
+                                .literal_separator(true)
+                                .build()
+                                .ok()
+                                .map(|g| g.compile_matcher())
+                        })
+                        .collect();
+                    if include_globs.is_empty() {
+                        None
+                    } else {
+                        Some((include_globs, ov))
+                    }
+                })
+                .flat_map(|(ms, ov)| {
+                    // each pattern gets its own matcher entry paired with ov
+                    ms.into_iter().map(move |m| (m, ov)).collect::<Vec<_>>()
+                })
+                .collect();
             let (dep_includes, dep_defines) = &inherited[name.as_str()];
 
             for source in &combined {
@@ -202,11 +237,33 @@ pub fn plan(
                 let obj = obj_dir.join(format!("{}.o", source.display()));
                 let dep_out = obj_dir.join(format!("{}.d", source.display()));
                 let is_c = source.extension().is_some_and(|ext| ext == "c");
+
+                // Resolution order (later wins): profile → target →
+                // target's profile-override → per-source override.
+                let mut unit_flags = flags.clone();
+                let mut unit_warnings = warnings;
+                // Resolution order (later wins): profile → target →
+                // target's profile-override → per-source override.
+                let matched_ov = override_matchers.iter().find(|(m, _)| m.is_match(source));
                 let std_flag = if is_c {
-                    profile.c_standard.map(|s| s.flag())
+                    compile_t.c_standard
+                        .or(profile.c_standard)
+                        .or_else(|| compile_t.profile.get(profile_name).and_then(|p| p.c_standard))
+                        .or_else(|| matched_ov.and_then(|(_, ov)| ov.c_standard))
+                        .map(|s| s.flag())
                 } else {
-                    profile.cxx_standard.map(|s| s.flag())
+                    compile_t.cxx_standard
+                        .or(profile.cxx_standard)
+                        .or_else(|| compile_t.profile.get(profile_name).and_then(|p| p.cxx_standard))
+                        .or_else(|| matched_ov.and_then(|(_, ov)| ov.cxx_standard))
+                        .map(|s| s.flag())
                 };
+                if let Some((_, ov)) = matched_ov {
+                    unit_flags.extend(ov.flags.iter().cloned());
+                    if let Some(w) = ov.warnings {
+                        unit_warnings = w;
+                    }
+                }
                 let program = if is_c { tc.cc.clone() } else { tc.cxx.clone() };
 
                 let mut unit_includes = own_includes.clone();
@@ -214,12 +271,17 @@ pub fn plan(
                 let mut unit_defines = own_defines.clone();
                 unit_defines.extend(dep_defines.iter().cloned());
                 unit_defines.extend(profile.defines.iter().cloned());
+                if let Some((_, ov)) = override_matchers.iter().find(|(m, _)| {
+                    m.is_match(source)
+                }) {
+                    unit_defines.extend(ov.defines.iter().cloned());
+                }
 
                 let args = Toolchain::compile_args(
                     &CompileInputs {
                         std_flag,
-                        profile_flags: &flags,
-                        warning_level: warnings,
+                        profile_flags: &unit_flags,
+                        warning_level: unit_warnings,
                         includes: &dedup(unit_includes),
                         defines: &dedup(unit_defines),
                     },
@@ -257,6 +319,15 @@ pub fn plan(
                     .map(|&i| node_output(&nodes[i]))
                     .collect();
                 args.extend(profile.link_flags.iter().cloned());
+                if let Some(compile_t) = compile_t {
+                    args.extend(compile_t.link_flags.iter().cloned());
+                    if let Some(po) = compile_t.profile.get(profile_name) {
+                        args.extend(po.link_flags.iter().cloned());
+                    }
+                    for dir in &compile_t.link_dirs {
+                        args.push(format!("-L{dir}"));
+                    }
+                }
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
                 args.extend(links.iter().cloned());
                 if has_shared {
@@ -311,6 +382,20 @@ pub fn plan(
                 args.push("-shared".to_owned());
                 args.push(format!("-Wl,-soname,{soname}"));
                 args.extend(profile.link_flags.iter().cloned());
+                args.extend(t.link_flags.iter().cloned());
+                if let Some(po) = t.profile.get(profile_name) {
+                    args.extend(po.link_flags.iter().cloned());
+                }
+                for dir in &t.link_dirs {
+                    args.push(format!("-L{dir}"));
+                }
+                args.extend(t.link_flags.iter().cloned());
+                if let Some(po) = t.profile.get(profile_name) {
+                    args.extend(po.link_flags.iter().cloned());
+                }
+                for dir in &t.link_dirs {
+                    args.push(format!("-L{dir}"));
+                }
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
                 args.extend(links.iter().cloned());
                 if has_shared {
@@ -532,6 +617,115 @@ mod tests {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+
+    fn fixture_load(root: &Path) -> (Resolved, Toolchain) {
+        let resolved = config::load(root).unwrap();
+        let tc = Toolchain::detect(&resolved.config.toolchain).unwrap();
+        (resolved, tc)
+    }
+
+    #[allow(dead_code)]
+    fn graph_plan(
+        resolved: &Resolved,
+        root: &Path,
+        tc: &Toolchain,
+        target: &str,
+        profile_name: &str,
+    ) -> Result<crate::graph::Plan> {
+        let profile = resolved.profiles[profile_name].clone();
+        plan(resolved, root, profile_name, &profile, tc, target)
+    }
+
+    #[test]
+    fn target_std_overrides_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "cbuild.toml", r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[profile.debug]
+cxx-standard = "c++17"
+
+[target.app]
+type = "executable"
+cxx-standard = "c++20"
+sources = ["src/**.cpp"]
+"#);
+        write(dir.path(), "src/main.cpp", "");
+
+        let (resolved, tc) = fixture_load(dir.path());
+        let plan = graph_plan(&resolved, dir.path(), &tc, "app", "debug").unwrap();
+        let node = plan.nodes.iter().find(|n| n.source.is_some()).unwrap();
+        assert!(
+            node.args.contains(&"-std=c++20".to_owned()),
+            "target std must override profile: {:?}",
+            node.args
+        );
+    }
+
+    #[test]
+    fn per_source_override_applies_only_to_matched_units() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "cbuild.toml", r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+
+    [[target.app.overrides]]
+    sources = ["src/vendored/**.cpp"]
+    flags = ["-O0"]
+    defines = ["VENDORED=1"]
+    warnings = "none"
+"#);
+        write(dir.path(), "src/main.cpp", "");
+        write(dir.path(), "src/vendored/foo.cpp", "");
+
+        let (resolved, tc) = fixture_load(dir.path());
+        let plan = graph_plan(&resolved, dir.path(), &tc, "app", "debug").unwrap();
+
+        let main = plan.nodes.iter().find(|n| n.label.contains("src/main.cpp")).unwrap();
+        assert!(!main.args.contains(&"-O0".to_owned()), "{:?}", main.args);
+        assert!(!main.args.contains(&"-DVENDORED=1".to_owned()));
+        assert!(main.args.contains(&"-Wall".to_owned()));
+
+        let vendored = plan.nodes.iter().find(|n| n.label.contains("vendored/foo.cpp")).unwrap();
+        assert!(vendored.args.contains(&"-O0".to_owned()), "{:?}", vendored.args);
+        assert!(vendored.args.contains(&"-DVENDORED=1".to_owned()));
+        assert!(!vendored.args.contains(&"-Wall".to_owned()), "warnings=none must drop -Wall");
+    }
+
+    #[test]
+    fn target_link_flags_dirs_and_profile_override_reach_link() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "cbuild.toml", r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+link-flags = ["-rdynamic"]
+link-dirs = ["third_party/out"]
+
+    [target.app.profile.release]
+    link-flags = ["-flto"]
+"#);
+        write(dir.path(), "src/main.cpp", "");
+
+        let (resolved, tc) = fixture_load(dir.path());
+        let plan = graph_plan(&resolved, dir.path(), &tc, "app", "release").unwrap();
+        let link = plan.nodes.last().unwrap();
+        for flag in ["-rdynamic", "-flto", "-Lthird_party/out"] {
+            assert!(link.args.contains(&flag.to_owned()), "missing {flag}: {:?}", link.args);
+        }
     }
 
     const MANIFEST: &str = r#"

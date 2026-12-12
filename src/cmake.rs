@@ -17,7 +17,7 @@ pub struct CMakeProject {
     pub link_libraries: HashMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct CMakeTarget {
     pub name: String,
@@ -28,11 +28,39 @@ pub struct CMakeTarget {
     pub compile_options: Vec<String>,
     pub link_libraries: Vec<String>,
     pub properties: HashMap<String, String>,
+    /// From target_compile_options() (visibility keywords stripped).
+    pub flags: Vec<String>,
+    /// From target_compile_features() (cxx_std_XX entries only).
+    pub cxx_standard: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Apply per-target key-value style commands (first arg = target name,
+/// second may be a PUBLIC/PRIVATE/INTERFACE keyword, rest = values).
+fn apply_target_kv<F>(project: &mut CMakeProject, args: &str, mut apply: F)
+where
+    F: FnMut(&mut CMakeTarget, &[String]),
+{
+    let args = split_cmake_args(args);
+    if args.is_empty() {
+        return;
+    }
+    let name = &args[0];
+    let Some(target) = project.targets.iter_mut().find(|t| &t.name == name) else {
+        return;
+    };
+    let mut rest = &args[1..];
+    if let Some(first) = rest.first()
+        && matches!(first.to_uppercase().as_str(), "PUBLIC" | "PRIVATE" | "INTERFACE")
+    {
+        rest = &rest[1..];
+    }
+    apply(target, rest);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(dead_code)]
 pub enum CMakeTargetType {
+    #[default]
     Executable,
     StaticLibrary,
     SharedLibrary,
@@ -128,6 +156,16 @@ pub fn parse_cmake(path: &Path) -> Result<crate::cmake::CMakeProject> {
                     project.include_directories.push(path);
                 }
             }
+        } else if let Some((_, args)) = parse_command(line, "target_compile_options") {
+            apply_target_kv(&mut project, args, |t, flags| t.flags.extend(flags.iter().cloned()));
+        } else if let Some((_, args)) = parse_command(line, "target_compile_features") {
+            apply_target_kv(&mut project, args, |t, feats| {
+                for f in feats {
+                    if let Some(std) = f.strip_prefix("cxx_std_") {
+                        t.cxx_standard = Some(std.to_string());
+                    }
+                }
+            });
         } else if let Some((_, args)) = parse_command(line, "add_subdirectory") {
             for arg in split_cmake_args(args) {
                 let sub_path = path.parent().unwrap().join(arg.trim()).join("CMakeLists.txt");
@@ -198,6 +236,8 @@ fn parse_target(cmd: &str, args: &str) -> Option<CMakeTarget> {
         compile_options: Vec::new(),
         link_libraries: Vec::new(),
         properties: HashMap::new(),
+        flags: Vec::new(),
+        cxx_standard: None,
     };
 
     for arg in &args[sources_start..] {

@@ -129,7 +129,6 @@ pub enum CMakeTargetType {
 
 impl CMakeTargetType {
     #[allow(dead_code)]
-    #[allow(dead_code)]
     pub fn to_cbuild_type(self) -> &'static str {
         match self {
             CMakeTargetType::Executable => "executable",

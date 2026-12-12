@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    #[serde(default)]
     pub project: Project,
     #[serde(default)]
     pub toolchain: Toolchain,
@@ -16,6 +17,17 @@ pub struct Config {
     pub target: BTreeMap<String, TargetDef>,
     #[serde(default)]
     pub cache: Cache,
+    #[serde(default)]
+    pub workspace: Option<Workspace>,
+}
+
+/// Multi-package workspace: members each have their own cbuild.toml with
+/// their own targets; cross-package dependencies use `package/target`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Workspace {
+    /// Member directories, relative to the workspace root.
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -184,6 +196,39 @@ impl TargetDef {
             TargetDef::Interface(_) | TargetDef::Custom(_) => false,
         }
     }
+
+    /// Platform tokens gating this target's inclusion.
+    pub fn platforms(&self) -> &[String] {
+        match self {
+            TargetDef::Executable(t)
+            | TargetDef::Static(t)
+            | TargetDef::Shared(t)
+            | TargetDef::Interface(t) => &t.platforms,
+            TargetDef::Custom(c) => &c.platforms,
+        }
+    }
+
+    /// Mutable access to this target's dependency list.
+    pub fn deps_mut(&mut self) -> &mut Vec<String> {
+        match self {
+            TargetDef::Executable(t)
+            | TargetDef::Static(t)
+            | TargetDef::Shared(t)
+            | TargetDef::Interface(t) => &mut t.deps,
+            TargetDef::Custom(c) => &mut c.deps,
+        }
+    }
+
+    /// Feature gates for this target's inclusion.
+    pub fn features(&self) -> &[String] {
+        match self {
+            TargetDef::Executable(t)
+            | TargetDef::Static(t)
+            | TargetDef::Shared(t)
+            | TargetDef::Interface(t) => &t.features,
+            TargetDef::Custom(c) => &c.features,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -244,7 +289,14 @@ pub struct CompileTarget {
     pub profile: BTreeMap<String, ProfileOverride>,
     /// Per-source-file overrides (vendored code, hot spots).
     #[serde(default)]
-    pub overrides: Vec<SourceOverride>,
+    pub overrides: Vec<SourceOverride>,    /// Platform tokens for conditional inclusion ("linux", "unix", "all").
+    /// The target participates only if every token matches the current OS.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Feature gates: the target participates only if every listed feature
+    /// is enabled via `cbuild build --features a,b`.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 /// Profile-scoped additions for one target; appended after the profile's
@@ -316,4 +368,10 @@ pub struct CustomTarget {
     /// (defaults to the project root).
     #[serde(default)]
     pub work_dir: Option<String>,
+    /// Platform tokens for conditional inclusion (see CompileTarget).
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Feature gates for conditional inclusion (see CompileTarget).
+    #[serde(default)]
+    pub features: Vec<String>,
 }

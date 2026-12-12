@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -249,12 +249,28 @@ pub fn run_init(
         update_config(root, &mut existing.config, &inferred)?;
         existing.config
     } else if from_cmake {
-        // Import from CMake
+        // Import from CMake: single-dir projects get one cbuild.toml,
+        // multi-dir projects get a workspace with per-directory members.
         let cmake_path = root.join("CMakeLists.txt");
         if !cmake_path.exists() {
             anyhow::bail!("CMakeLists.txt not found");
         }
         let cmake_project = parse_cmake(&cmake_path)?;
+        let multi_dir = cmake_project.targets.iter()
+            .map(|t| t.dir.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .len() > 1;
+        if multi_dir {
+            let written = convert_cmake_to_workspace(&cmake_project, root, &project_name)?;
+            for w in &written {
+                println!("wrote {}", w.display());
+            }
+            println!(
+                "next steps:\n  cbuild build\n  (migrated {} targets across {} dirs; review generated configs)",
+                cmake_project.targets.len(), written.len()
+            );
+            return Ok(());
+        }
         let mut config = Config::default();
         config.project.name = project_name.clone();
         // Convert CMake project to cbuild config
@@ -367,13 +383,31 @@ fn parse_cxx_standard(std: &str) -> Option<crate::config::CxxStandard> {
     })
 }
 
-/// Convert CMake project to cbuild config
+/// Choose the most representative default target: largest executable first.
+fn pick_default_target(config: &Config) -> String {
+    let mut exes: Vec<(&String, usize)> = config.target.iter()
+        .filter(|(_, d)| matches!(d, crate::config::TargetDef::Executable(_)))
+        .map(|(k, d)| (k, d.compile().map(|c| c.sources.len()).unwrap_or(0)))
+        .collect();
+    exes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    if let Some((name, _)) = exes.first() {
+        return (*name).clone();
+    }
+    config.target.keys().next().cloned().unwrap_or_else(|| "app".to_owned())
+}
+
+/// Convert CMake project to cbuild config.
+///
+/// `target_link_libraries` entries matching other migrated target names
+/// become `deps`; the rest stay as `-l` links. PUBLIC/PRIVATE visibility
+/// maps to propagated vs own-only includes/links.
 fn convert_cmake_to_config(
     cmake: crate::cmake::CMakeProject,
     mut config: Config,
     project_name: &str,
 ) -> Result<Config> {
     use crate::config::{CompileTarget, TargetDef, WarningLevel};
+    use crate::cmake::CMakeTargetType;
 
     // CMake's own project() name takes precedence over the directory name.
     if let Some(cmake_name) = cmake.name {
@@ -387,115 +421,252 @@ fn convert_cmake_to_config(
 
     // Set C++ standard from CMake
     if let Some(std) = cmake.cxx_standard
-        && let Ok(std_val) = std.parse::<u32>() {
-            let cxx_std = match std_val {
-                98 => crate::config::CxxStandard::Cxx98,
-                11 => crate::config::CxxStandard::Cxx11,
-                14 => crate::config::CxxStandard::Cxx14,
-                17 => crate::config::CxxStandard::Cxx17,
-                20 => crate::config::CxxStandard::Cxx20,
-                23 => crate::config::CxxStandard::Cxx23,
-                26 => crate::config::CxxStandard::Cxx26,
-                _ => crate::config::CxxStandard::Cxx17,
-            };
+        && let Some(cxx_std) = parse_cxx_standard(&std) {
             let profile = config.profile.entry("debug".to_string()).or_default();
             profile.cxx_standard = Some(cxx_std);
         }
 
-    // Add global include directories
+    // Global include directories
     let global_includes: Vec<String> = cmake.include_directories.iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
-    // Convert targets
-    for cmake_target in cmake.targets {
-        let sources: Vec<String> = cmake_target.sources.iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
+    // Map target name -> definition for dep resolution.
+    let by_name: std::collections::HashMap<&str, &crate::cmake::CMakeTarget> =
+        cmake.targets.iter().map(|t| (t.name.as_str(), t)).collect();
 
-        let mut includes: Vec<String> = cmake_target.include_directories.iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        for inc in &global_includes {
-            if !includes.contains(inc) {
-                includes.push(inc.clone());
+    // Per-directory grouping for workspace output.
+    let mut by_dir: std::collections::BTreeMap<PathBuf, Vec<&crate::cmake::CMakeTarget>> =
+        std::collections::BTreeMap::new();
+    for t in &cmake.targets {
+        let d = t.dir.strip_prefix("./").unwrap_or(&t.dir).to_path_buf();
+        by_dir.entry(d).or_default().push(t);
+    }
+
+    // A links entry that names another migrated target is a dependency.
+    let is_dep = |lib: &str, self_name: &str| -> bool {
+        by_name.contains_key(lib) && lib != self_name
+    };
+
+    for (dir, dir_targets) in &by_dir {
+        let _dir = dir.strip_prefix("./").unwrap_or(dir);
+        for cmake_target in dir_targets {
+            let sources: Vec<String> = cmake_target.sources.iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+
+            let mut includes: Vec<String> = cmake_target.include_directories.iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            for inc in &global_includes {
+                if !includes.contains(inc) {
+                    includes.push(inc.clone());
+                }
             }
-        }
+            let private_includes: Vec<String> = cmake_target.private_include_directories.iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
 
-        let defines: Vec<String> = cmake_target.compile_definitions.iter()
-            .map(|(k, v)| match v {
-                Some(val) => format!("{k}={val}"),
-                None => k.clone(),
-            })
-            .collect();
-
-        let compile_target = CompileTarget {
-            flags: cmake_target.flags.clone(),
-            cxx_standard: cmake_target.cxx_standard.as_deref()
-                .and_then(parse_cxx_standard),
-            sources,
-            includes,
-            defines,
-            links: cmake_target.link_libraries.clone(),
-            deps: Vec::new(), // Will be resolved later
-            abi_version: None,
-            warnings: WarningLevel::Basic,
-            test: false,
-            ..Default::default()
-        };
-
-        let target_def = match cmake_target.target_type {
-            crate::cmake::CMakeTargetType::Executable => TargetDef::Executable(compile_target),
-            crate::cmake::CMakeTargetType::StaticLibrary => TargetDef::Static(compile_target),
-            crate::cmake::CMakeTargetType::SharedLibrary
-            | crate::cmake::CMakeTargetType::ModuleLibrary => TargetDef::Shared(compile_target),
-            crate::cmake::CMakeTargetType::InterfaceLibrary => {
-                TargetDef::Interface(crate::config::CompileTarget {
-                    sources: Vec::new(),
-                    includes: cmake_target.include_directories.iter()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .collect(),
-                    defines: cmake_target.compile_definitions.iter()
-                        .map(|(k, v)| match v {
-                            Some(val) => format!("{k}={val}"),
-                            None => k.clone(),
-                        })
-                        .collect(),
-                    links: Vec::new(),
-                    deps: Vec::new(),
-                    abi_version: None,
-                    warnings: WarningLevel::Basic,
-                    test: false,
-                    ..Default::default()
+            let defines: Vec<String> = cmake_target.compile_definitions.iter()
+                .map(|(k, v)| match v {
+                    Some(val) => format!("{k}={val}"),
+                    None => k.clone(),
                 })
+                .collect();
+
+            // Deps from links referencing other targets; rest are -l links.
+            let mut deps = Vec::new();
+            let mut links = Vec::new();
+            for lib in &cmake_target.link_libraries {
+                if is_dep(lib, &cmake_target.name) {
+                    // Cross-directory deps get `dir/pkg` qualified later;
+                    // here record the bare target name.
+                    deps.push(lib.clone());
+                } else {
+                    links.push(lib.clone());
+                }
             }
-            crate::cmake::CMakeTargetType::Unknown => continue,
-        };
+            let mut private_links = Vec::new();
+            for lib in &cmake_target.private_link_libraries {
+                if is_dep(lib, &cmake_target.name) {
+                    deps.push(lib.clone());
+                } else {
+                    private_links.push(lib.clone());
+                }
+            }
 
-        config.target.insert(cmake_target.name, target_def);
+            let compile_target = CompileTarget {
+                flags: cmake_target.flags.clone(),
+                cxx_standard: cmake_target.cxx_standard.as_deref()
+                    .and_then(parse_cxx_standard),
+                sources,
+                includes,
+                private_includes,
+                defines,
+                links,
+                private_links,
+                deps,
+                abi_version: None,
+                warnings: WarningLevel::Basic,
+                test: false,
+                ..Default::default()
+            };
+
+            let target_def = match cmake_target.target_type {
+                CMakeTargetType::Executable => TargetDef::Executable(compile_target),
+                CMakeTargetType::StaticLibrary => TargetDef::Static(compile_target),
+                CMakeTargetType::SharedLibrary | CMakeTargetType::ModuleLibrary => {
+                    TargetDef::Shared(compile_target)
+                }
+                CMakeTargetType::InterfaceLibrary => TargetDef::Interface(compile_target),
+                CMakeTargetType::Unknown => continue,
+            };
+
+            config.target.insert(cmake_target.name.clone(), target_def);
+        }
     }
 
-    // Set default target: prefer the executable with the most sources
-    // (usually the project's main program), else any executable, else the
-    // first target alphabetically.
-    if config.project.default_target.is_none() {
-        config.project.default_target = Some(pick_default_target(&config));
-    }
+    // Set default target: prefer the executable with the most sources.
+    config.project.default_target = Some(pick_default_target(&config));
 
     Ok(config)
 }
 
-/// Choose the most representative default target: largest executable first.
-fn pick_default_target(config: &Config) -> String {
-    let mut exes: Vec<(&String, usize)> = config.target.iter()
-        .filter(|(_, d)| matches!(d, crate::config::TargetDef::Executable(_)))
-        .map(|(k, d)| (k, d.compile().map(|c| c.sources.len()).unwrap_or(0)))
-        .collect();
-    exes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    if let Some((name, _)) = exes.first() {
-        return (*name).clone();
+/// Convert CMake project to cbuild workspace: emits a root `cbuild.toml`
+/// with `[workspace]` and one member `cbuild.toml` per directory that has
+/// targets. Returns the list of written files.
+fn convert_cmake_to_workspace(
+    cmake: &crate::cmake::CMakeProject,
+    root: &Path,
+    project_name: &str,
+) -> Result<Vec<PathBuf>> {
+    // Reuse the flat conversion to get all targets, then regroup.
+    let flat = convert_cmake_to_config(
+        crate::cmake::CMakeProject {
+            name: cmake.name.clone(),
+            version: cmake.version.clone(),
+            cxx_standard: cmake.cxx_standard.clone(),
+            targets: cmake.targets.clone(),
+            include_directories: cmake.include_directories.clone(),
+            compile_definitions: cmake.compile_definitions.clone(),
+            link_libraries: cmake.link_libraries.clone(),
+        },
+        Config::default(),
+        project_name,
+    )?;
+
+    // Group by the definition directory recorded on each target.
+    let dir_of: std::collections::HashMap<&str, &Path> =
+        cmake.targets.iter().map(|t| (t.name.as_str(), t.dir.as_path())).collect();
+
+    let mut by_dir: std::collections::BTreeMap<String, Vec<(String, crate::config::TargetDef)>> =
+        std::collections::BTreeMap::new();
+    for (name, def) in &flat.target {
+        let dir = dir_of.get(name.as_str())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_owned());
+        by_dir.entry(dir).or_default().push((name.clone(), def.clone()));
     }
-    config.target.keys().next().cloned().unwrap_or_else(|| "app".to_owned())
+
+    // Package name per directory: the relative dir path itself.
+    let pkg_of_dir = |dir: &str| -> String {
+        let dir = dir.trim_start_matches("./");
+        if dir == "." || dir.is_empty() {
+            project_name.to_string()
+        } else {
+            dir.to_string()
+        }
+    };
+
+    // Rewrite deps: bare target names -> "pkg/target" using the target's dir.
+    let target_pkg: std::collections::HashMap<String, String> = flat.target.keys().map(|name| {
+            let dir = dir_of.get(name.as_str())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".".to_owned());
+            (name.clone(), pkg_of_dir(&dir))
+        })
+        .collect();
+
+    let mut written = Vec::new();
+
+    // Single-dir project: one cbuild.toml, no workspace.
+    if by_dir.len() == 1 {
+        let (dir, targets) = by_dir.iter().next().unwrap();
+        let mut config = Config::default();
+        config.project.name = project_name_from(&flat.project.name);
+        config.project.version = flat.project.version.clone();
+        config.project.default_target = flat.project.default_target.clone();
+        config.profile = flat.profile.clone();
+        for (name, def) in targets {
+            let mut def = def.clone();
+            for dep in def.deps_mut() {
+                if target_pkg.contains_key(dep) {
+                    // same-dir dep stays bare (single package)
+                    let _ = target_pkg.get(dep);
+                }
+            }
+            config.target.insert(name.clone(), def);
+        }
+        let path = root.join("cbuild.toml");
+        // member-relative: strip dir prefix from paths
+        let member_root = if dir == "." { root.to_path_buf() } else { root.join(dir) };
+        write_config_member(&config, &member_root, dir)?;
+        written.push(path);
+        return Ok(written);
+    }
+
+    // Multi-dir: root workspace + per-dir members.
+    let root_config = Config {
+        workspace: Some(crate::config::Workspace {
+            members: by_dir.keys().cloned().collect(),
+        }),
+        profile: flat.profile.clone(),
+        project: crate::config::Project {
+            name: project_name_from(&flat.project.name),
+            version: flat.project.version.clone(),
+            default_target: flat.project.default_target.clone()
+                .map(|dt| {
+                    let pkg = target_pkg.get(&dt).cloned().unwrap_or_default();
+                    format!("{pkg}/{dt}")
+                }),
+        },
+        ..Config::default()
+    };
+
+    let root_path = root.join("cbuild.toml");
+    fs::write(&root_path, toml::to_string_pretty(&root_config)?)?;
+    written.push(root_path);
+
+    for (dir, targets) in &by_dir {
+        let member_dir = if dir == "." { root.to_path_buf() } else { root.join(dir) };
+        fs::create_dir_all(&member_dir)?;
+        let mut member_config = Config::default();
+        member_config.project.name = pkg_of_dir(dir);
+        for (name, def) in targets {
+            let mut def = def.clone();
+            // deps to targets in OTHER dirs become cross-package; same-dir stay bare
+            for dep in def.deps_mut() {
+                if let Some(dep_pkg) = target_pkg.get(dep)
+                    && dep_pkg != &pkg_of_dir(dir) {
+                        *dep = format!("{dep_pkg}/{dep}");
+                    }
+            }
+            member_config.target.insert(name.clone(), def);
+        }
+        let path = member_dir.join("cbuild.toml");
+        write_config_member(&member_config, &member_dir, dir)?;
+        written.push(path);
+    }
+
+    Ok(written)
+}
+
+/// Serialize a member config, stripping the project header when it is a
+/// pure workspace member (name only).
+fn write_config_member(config: &Config, member_root: &Path, _dir: &str) -> Result<()> {
+    let text = toml::to_string_pretty(config)?;
+    fs::write(member_root.join("cbuild.toml"), text)?;
+    Ok(())
 }
 
 /// Convert Makefile project to cbuild config

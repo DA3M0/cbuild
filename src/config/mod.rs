@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod model;
+mod templates;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,8 +13,8 @@ use thiserror::Error;
 
 #[allow(unused_imports)]
 pub use model::{
-    Cache, CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, SourceOverride,
-    TargetDef, Toolchain, WarningLevel,
+    Cache, CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, Project,
+    SourceOverride, TargetDef, Toolchain, WarningLevel, Workspace,
 };
 
 pub const MANIFEST_NAME: &str = "cbuild.toml";
@@ -42,6 +43,8 @@ pub enum ConfigError {
     InvalidAbiVersion(String),
     #[error("no targets are defined")]
     NoTargets,
+    #[error("no `default-target` set; available targets: {available}")]
+    NoDefaultTarget { available: String },
 }
 
 /// A parsed and validated configuration, with built-in profiles merged in.
@@ -56,26 +59,194 @@ impl Resolved {
         match &self.config.project.default_target {
             Some(name) => Ok(name),
             None if self.config.target.len() == 1 => Ok(self.config.target.keys().next().unwrap()),
-            None => Err(ConfigError::NoTargets.into()),
+            None => {
+                let available = self.config.target.keys().cloned().collect::<Vec<_>>().join(", ");
+                Err(ConfigError::NoDefaultTarget { available }.into())
+            }
         }
     }
 }
 
-/// Load, parse, and validate `cbuild.toml` under `root`.
+/// Load, parse, and validate `cbuild.toml` under `root` (no features enabled).
 pub fn load(root: &Path) -> Result<Resolved> {
+    load_with_features(root, &[])
+}
+
+/// Load with the given feature set enabled (conditional targets whose
+/// `features` are all listed participate in the build).
+pub fn load_with_features(root: &Path, features: &[String]) -> Result<Resolved> {
     let manifest = root.join(MANIFEST_NAME);
     let text = std::fs::read_to_string(&manifest)
         .with_context(|| format!("failed to read {}", manifest.display()))?;
-    parse(&text).with_context(|| format!("failed to parse {}", manifest.display()))
+    parse_with_features_inner(root, &text, features, false)
+        .with_context(|| format!("failed to parse {}", manifest.display()))
 }
 
 /// Parse manifest text and run all validation. Exposed for tests.
 pub fn parse(text: &str) -> Result<Resolved> {
-    let config: Config = toml::from_str(text)?;
+    parse_with_features_inner(Path::new("."), text, &[], false)
+}
+
+/// `is_member` disables validation: workspace members are validated after
+/// being merged into the unified graph (cross-package deps cannot resolve
+/// within a single member).
+fn parse_with_features_inner(
+    root: &Path,
+    text: &str,
+    features: &[String],
+    is_member: bool,
+) -> Result<Resolved> {
+    let mut value: toml::Value = toml::from_str(text)?;
+    templates::resolve_templates(&mut value)?;
+
+    let mut config: Config = value.try_into()?;
+
+    // Conditional targets: dropped unless every listed platform matches the
+    // current OS and every listed feature is enabled.
+    let current = current_platform();
+    config.target.retain(|name, def| {
+        let (platforms, features_req) = (def.platforms(), def.features());
+        let platform_ok = platforms.iter().all(|p| platform_matches(p, &current));
+        let feature_ok = features_req.iter().all(|f| features.contains(f));
+        let keep = platform_ok && feature_ok;
+        if !keep {
+            eprintln!(
+                "note: target `{name}` excluded (platforms={platforms:?}, features={features_req:?}; enabled: {features:?})"
+            );
+        }
+        keep
+    });
+
+    // A pure workspace root (no [project]) has an empty name; that is fine
+    // as long as it has no targets of its own.
+    let is_pure_workspace = config.workspace.is_some() && config.target.is_empty();
+    let _ = is_pure_workspace;
+
+    // Workspace: merge member packages into one graph. Member targets are
+    // namespaced `package/target`; member-relative paths are normalized to
+    // workspace-root-relative so the graph planner stays unchanged.
+    if let Some(workspace) = config.workspace.clone() {
+        let mut merged_targets = config.target.clone();
+        let root_pkg = config.project.name.clone();
+        // Root package targets keep their plain names when the root has no
+        // [project].name collision; prefix them like members for uniformity.
+        if !merged_targets.is_empty() {
+            let renamed = merged_targets
+                .into_iter()
+                .map(|(k, v)| (format!("{root_pkg}/{k}"), v))
+                .collect();
+            merged_targets = renamed;
+        }
+        for member_raw in &workspace.members {
+            let member = member_raw.trim_start_matches("./");
+            let member_dir = root.join(member);
+            let member_manifest = member_dir.join(MANIFEST_NAME);
+            if !member_manifest.exists() {
+                return Err(anyhow::anyhow!(
+                    "workspace member `{member}` has no {}",
+                    MANIFEST_NAME
+                ));
+            }
+            let member_text = std::fs::read_to_string(&member_manifest)
+                .with_context(|| format!("failed to read {}", member_manifest.display()))?;
+            let member_resolved = parse_with_features_inner(&member_dir, &member_text, features, true)
+                .with_context(|| format!("workspace member `{member}`"))?;
+            let pkg = member_resolved.config.project.name.clone();
+            if pkg.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "workspace member `{member}` has no project name"
+                ));
+            }
+            for (target_name, mut def) in member_resolved.config.target {
+                let qualified = format!("{pkg}/{target_name}");
+                normalize_member_paths(&mut def, member);
+                if merged_targets.contains_key(&qualified) {
+                    return Err(anyhow::anyhow!(
+                        "duplicate target `{qualified}` in workspace"
+                    ));
+                }
+                // Rewrite same-package dep references to qualified names.
+                for dep in def.deps_mut() {
+                    if !dep.contains('/') {
+                        *dep = format!("{pkg}/{dep}");
+                    }
+                }
+                merged_targets.insert(qualified, def);
+            }
+        }
+        config.target = merged_targets;
+    }
+
     let profiles = builtin_profiles(&config);
     let resolved = Resolved { config, profiles };
-    validate(&resolved)?;
+    if !is_member {
+        validate(&resolved)?;
+    }
     Ok(resolved)
+}
+
+/// Normalize member-relative paths in a target definition to
+/// workspace-root-relative.
+fn normalize_member_paths(def: &mut TargetDef, member_dir: &str) {
+    fn prefix(list: &mut [String], member_dir: &str) {
+        for p in list.iter_mut() {
+            let joined = Path::new(member_dir).join(&*p);
+            *p = joined.to_string_lossy().to_string();
+        }
+    }
+    match def {
+        TargetDef::Executable(t) | TargetDef::Static(t) | TargetDef::Shared(t) => {
+            prefix(&mut t.sources, member_dir);
+            prefix(&mut t.includes, member_dir);
+            prefix(&mut t.private_includes, member_dir);
+            prefix(&mut t.private_defines, member_dir);
+            prefix(&mut t.link_dirs, member_dir);
+            prefix(&mut t.install_headers, member_dir);
+            for ov in &mut t.overrides {
+                prefix(&mut ov.sources, member_dir);
+            }
+        }
+        TargetDef::Interface(t) => {
+            prefix(&mut t.sources, member_dir);
+            prefix(&mut t.includes, member_dir);
+        }
+        TargetDef::Custom(t) => {
+            prefix(&mut t.inputs, member_dir);
+            prefix(&mut t.outputs, member_dir);
+            if let Some(wd) = t.work_dir.as_mut() {
+                *wd = Path::new(member_dir).join(&*wd).to_string_lossy().to_string();
+            }
+        }
+    }
+}
+
+/// Extract `platforms` / `features` arrays for a target from the raw TOML
+/// (they are consumed during load and are not part of the typed schema).
+fn conditional_attrs(value: &toml::Value, name: &str) -> (Vec<String>, Vec<String>) {
+    let get_list = |key: &str| -> Vec<String> {
+        value
+            .get("target")
+            .and_then(|t| t.get(name))
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (get_list("platforms"), get_list("features"))
+}
+
+/// The platform token for the running OS. Linux-only today; "unix" also
+/// matches.
+fn current_platform() -> String {
+    "linux".to_owned()
+}
+
+fn platform_matches(token: &str, current: &str) -> bool {
+    token == "all" || token == current || (token == "unix" && current == "linux")
 }
 
 /// Built-in `debug` and `release` profiles, overridden by user entries.
@@ -115,7 +286,7 @@ fn builtin_profiles(config: &Config) -> BTreeMap<String, Profile> {
 
 fn validate(resolved: &Resolved) -> Result<()> {
     let config = &resolved.config;
-    if config.target.is_empty() {
+    if config.target.is_empty() && config.workspace.is_none() {
         return Err(ConfigError::NoTargets.into());
     }
 

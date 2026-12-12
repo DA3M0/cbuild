@@ -27,8 +27,9 @@ pub fn cmd_build(
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
     cache_flag: bool,
+    features: &[String],
 ) -> Result<BuildSummary> {
-    let resolved = config::load(root)?;
+    let resolved = config::load_with_features(root, features)?;
     let profile = resolve_profile(&resolved, profile_name)?.clone();
     let target_name = resolve_target(&resolved, target_arg)?;
     let def = resolved
@@ -105,9 +106,10 @@ pub fn cmd_run(
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
     cache_flag: bool,
+    features: &[String],
 ) -> Result<()> {
     {
-        let resolved = config::load(root)?;
+        let resolved = config::load_with_features(root, features)?;
         let target_name = resolve_target(&resolved, target_arg)?;
         let def = resolved
             .config
@@ -122,7 +124,7 @@ pub fn cmd_run(
         }
     }
 
-    cmd_build(root, target_arg, profile_name, verbose, jobs, cancel, cache_flag)?;
+    cmd_build(root, target_arg, profile_name, verbose, jobs, cancel, cache_flag, features)?;
 
     let binary = {
         let resolved = config::load(root)?;
@@ -146,17 +148,24 @@ pub fn cmd_graph(root: &Path, dot: bool) -> Result<()> {
     if dot {
         print_dot(&resolved);
     } else {
-        print_tree(&resolved)?;
+        // Without a resolvable default target, print every target's tree.
+        match resolved.default_target() {
+            Ok(root_target) => {
+                println!("{root_target} [{}]", resolved.config.target[root_target].kind());
+                let mut out = String::new();
+                tree(&resolved, root_target, "", &mut out);
+                print!("{out}");
+            }
+            Err(_) => {
+                for name in resolved.config.target.keys() {
+                    println!("{name} [{}]", resolved.config.target[name].kind());
+                    let mut out = String::new();
+                    tree(&resolved, name, "", &mut out);
+                    print!("{out}");
+                }
+            }
+        }
     }
-    Ok(())
-}
-
-fn print_tree(resolved: &Resolved) -> Result<()> {
-    let root_target = resolved.default_target()?;
-    println!("{root_target} [{}]", kind(resolved, root_target));
-    let mut out = String::new();
-    tree(resolved, root_target, "", &mut out);
-    print!("{out}");
     Ok(())
 }
 
@@ -226,8 +235,9 @@ pub fn cmd_install(
     verbose: bool,
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
+    features: &[String],
 ) -> Result<()> {
-    let resolved = config::load(root)?;
+    let resolved = config::load_with_features(root, features)?;
     resolve_profile(&resolved, profile_name)?;
 
     let installable: Vec<String> = resolved
@@ -256,7 +266,7 @@ pub fn cmd_install(
     }
 
     for name in &installable {
-        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel, false)?;
+        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel, false, features)?;
     }
 
     for name in &installable {
@@ -389,6 +399,7 @@ mod tests {
             4,
             &std::sync::atomic::AtomicBool::new(false),
             false,
+            &[],
         )
     }
 
@@ -808,6 +819,7 @@ sources = ["plain/**.cpp"]
             4,
             &std::sync::atomic::AtomicBool::new(false),
             false,
+            &[],
         )
         .unwrap();
         assert_eq!((summary.passed, summary.failed), (1, 0));
@@ -839,6 +851,7 @@ test = true
             4,
             &std::sync::atomic::AtomicBool::new(false),
             false,
+            &[],
         )
         .unwrap();
         assert_eq!((summary.passed, summary.failed), (0, 1));
@@ -1049,7 +1062,7 @@ install-headers = ["include"]
     write(root, "include/core.h", "#pragma once\n");
 
     cmd_install(root, "debug", prefix.to_str().unwrap(), false, 4,
-        &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        &std::sync::atomic::AtomicBool::new(false), &[]).unwrap();
 
     assert!(prefix.join("bin/app").is_file());
     assert!(prefix.join("lib/libcore.a").is_file());
@@ -1113,8 +1126,9 @@ pub fn cmd_test(
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
     cache_flag: bool,
+    features: &[String],
 ) -> Result<TestSummary> {
-    let resolved = config::load(root)?;
+    let resolved = config::load_with_features(root, features)?;
     resolve_profile(&resolved, profile_name)?;
 
     let test_targets: Vec<String> = resolved
@@ -1147,7 +1161,7 @@ pub fn cmd_test(
     let mut passed = 0;
     let mut failed = 0;
     for name in &runnable {
-        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel, cache_flag)?;
+        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel, cache_flag, features)?;
         let binary = root.join("build").join(profile_name).join(name);
         println!("     Running `{name}`");
         let status = Command::new(&binary)

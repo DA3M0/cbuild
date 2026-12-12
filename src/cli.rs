@@ -50,6 +50,9 @@ pub enum Command {
         /// Enable the local compile cache (or [cache] in cbuild.toml)
         #[arg(long)]
         cache: bool,
+        /// Comma-separated feature gates for conditional targets
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
     },
     /// Build and run a target, passing extra arguments to it
     Run {
@@ -70,6 +73,9 @@ pub enum Command {
         /// Enable the local compile cache (or [cache] in cbuild.toml)
         #[arg(long)]
         cache: bool,
+        /// Comma-separated feature gates for conditional targets
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
     },
     /// Build and run all executable targets marked test = true
     Test {
@@ -85,6 +91,9 @@ pub enum Command {
         /// Enable the local compile cache (or [cache] in cbuild.toml)
         #[arg(long)]
         cache: bool,
+        /// Comma-separated feature gates for conditional targets
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
     },
     /// Generate compile_commands.json for editor tooling
     Compiledb {
@@ -113,6 +122,9 @@ pub enum Command {
         /// Number of parallel jobs (defaults to CPU count)
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
+        /// Comma-separated feature gates for conditional targets
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
     },
     /// Remove build outputs
     Clean {

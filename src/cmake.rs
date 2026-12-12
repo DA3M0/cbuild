@@ -32,6 +32,64 @@ pub struct CMakeTarget {
     pub flags: Vec<String>,
     /// From target_compile_features() (cxx_std_XX entries only).
     pub cxx_standard: Option<String>,
+    /// Directory containing the CMakeLists.txt that defines this target.
+    pub dir: PathBuf,
+    /// target_include_directories marked PRIVATE.
+    pub private_include_directories: Vec<PathBuf>,
+    /// target_link_libraries marked PRIVATE.
+    pub private_link_libraries: Vec<String>,
+}
+
+/// Split a per-target command's args by visibility keyword: (public, private).
+/// `target <VIS> args...` — args before any keyword are public (CMake
+/// legacy semantics).
+fn split_visibility(
+    args: &str,
+    project: &mut CMakeProject,
+    mut public: impl FnMut(&mut CMakeTarget, &[String]),
+    mut private: impl FnMut(&mut CMakeTarget, &[String]),
+) {
+    apply_target_kv_project(project, args, |t, rest| {
+        let mut public_args = Vec::new();
+        let mut private_args = Vec::new();
+        let mut current_visibility = "public";
+        for arg in rest {
+            match arg.to_uppercase().as_str() {
+                "PUBLIC" | "INTERFACE" => current_visibility = "public",
+                "PRIVATE" => current_visibility = "private",
+                _ => {
+                    if current_visibility == "private" {
+                        private_args.push(arg.clone());
+                    } else {
+                        public_args.push(arg.clone());
+                    }
+                }
+            }
+        }
+        if !public_args.is_empty() {
+            public(t, &public_args);
+        }
+        if !private_args.is_empty() {
+            private(t, &private_args);
+        }
+    });
+}
+
+/// Like apply_target_kv but passes all args after the target name (and
+/// visibility keyword) without filtering.
+fn apply_target_kv_project<F>(project: &mut CMakeProject, args: &str, mut apply: F)
+where
+    F: FnMut(&mut CMakeTarget, &[String]),
+{
+    let args = split_cmake_args(args);
+    if args.is_empty() {
+        return;
+    }
+    let name = &args[0];
+    let Some(target) = project.targets.iter_mut().find(|t| &t.name == name) else {
+        return;
+    };
+    apply(target, &args[1..]);
 }
 
 /// Apply per-target key-value style commands (first arg = target name,
@@ -70,6 +128,7 @@ pub enum CMakeTargetType {
 }
 
 impl CMakeTargetType {
+    #[allow(dead_code)]
     #[allow(dead_code)]
     pub fn to_cbuild_type(self) -> &'static str {
         match self {
@@ -146,7 +205,8 @@ pub fn parse_cmake(path: &Path) -> Result<crate::cmake::CMakeProject> {
         } else if let Some((cmd, args)) =
             parse_any_command(line, &["add_executable", "add_library"])
         {
-            if let Some(target) = parse_target(cmd, args) {
+            if let Some(mut target) = parse_target(cmd, args) {
+                target.dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
                 project.targets.push(target);
             }
         } else if let Some((_, args)) = parse_command(line, "include_directories") {
@@ -156,6 +216,28 @@ pub fn parse_cmake(path: &Path) -> Result<crate::cmake::CMakeProject> {
                     project.include_directories.push(path);
                 }
             }
+        } else if let Some((_, args)) = parse_command(line, "target_include_directories") {
+            split_visibility(args, &mut project, |t, dirs| {
+                for d in dirs {
+                    let p = PathBuf::from(d);
+                    if !t.include_directories.contains(&p) {
+                        t.include_directories.push(p);
+                    }
+                }
+            }, |t, dirs| {
+                for d in dirs {
+                    let p = PathBuf::from(d);
+                    if !t.private_include_directories.contains(&p) {
+                        t.private_include_directories.push(p);
+                    }
+                }
+            });
+        } else if let Some((_, args)) = parse_command(line, "target_link_libraries") {
+            split_visibility(args, &mut project, |t, libs| {
+                t.link_libraries.extend(libs.iter().cloned());
+            }, |t, libs| {
+                t.private_link_libraries.extend(libs.iter().cloned());
+            });
         } else if let Some((_, args)) = parse_command(line, "target_compile_options") {
             apply_target_kv(&mut project, args, |t, flags| t.flags.extend(flags.iter().cloned()));
         } else if let Some((_, args)) = parse_command(line, "target_compile_features") {
@@ -238,6 +320,9 @@ fn parse_target(cmd: &str, args: &str) -> Option<CMakeTarget> {
         properties: HashMap::new(),
         flags: Vec::new(),
         cxx_standard: None,
+        dir: PathBuf::new(),
+        private_include_directories: Vec::new(),
+        private_link_libraries: Vec::new(),
     };
 
     for arg in &args[sources_start..] {

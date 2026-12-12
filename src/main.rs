@@ -56,6 +56,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             verbose,
             jobs,
             cache,
+            features,
         } => {
             build::cmd_build(
                 Path::new("."),
@@ -65,6 +66,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
                 jobs_value(jobs),
                 cancelled,
                 cache,
+                &features,
             )?;
             Ok(())
         }
@@ -75,6 +77,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             args,
             jobs,
             cache,
+            features,
         } => build::cmd_run(
             Path::new("."),
             target.as_deref(),
@@ -84,12 +87,14 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             jobs_value(jobs),
             cancelled,
             cache,
+            &features,
         ),
         Command::Test {
             profile,
             verbose,
             jobs,
             cache,
+            features,
         } => {
             let summary = build::cmd_test(
                 Path::new("."),
@@ -98,6 +103,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
                 jobs_value(jobs),
                 cancelled,
                 cache,
+                &features,
             )?;
             if summary.failed > 0 {
                 std::process::exit(1);
@@ -111,6 +117,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             prefix,
             verbose,
             jobs,
+            features,
         } => {
             build::cmd_install(
                 Path::new("."),
@@ -119,6 +126,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
                 verbose,
                 jobs_value(jobs),
                 cancelled,
+                &features,
             )?;
             Ok(())
         }

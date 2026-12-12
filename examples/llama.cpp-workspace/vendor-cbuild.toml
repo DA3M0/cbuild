@@ -1,0 +1,22 @@
+# ============================================================
+# vendor/cpp-httplib — vendored dependency (vendor/cpp-httplib/cbuild.toml)
+# ============================================================
+# Split-mode library: implementation TU compiled separately.
+# All includes are PRIVATE: consumers include httplib.h but the
+# implementation stays inside this target.
+
+[project]
+name = "vendor/cpp-httplib"
+
+[target.cpp-httplib]
+type = "static"
+sources = ["httplib.cpp"]
+includes = ["."]
+defines = [
+    "CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=1048576",
+    "CPPHTTPLIB_LISTEN_BACKLOG=512",
+    "CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=32768",
+    "CPPHTTPLIB_TCP_NODELAY=1",
+]
+warnings = "none"
+private-includes = ["."]

@@ -1,0 +1,36 @@
+# ============================================================
+# tools — CLI/bench/quantize etc. (place at tools/llama-bench/cbuild.toml)
+# ============================================================
+# All tools share the same shape via template: depends on llama + common.
+# This is where templates shine — 10+ tools, zero repetition.
+
+[project]
+name = "tools/llama-bench"
+
+[templates.tool]
+type = "executable"
+includes = ["../common", "../src", "../include", "../vendor/nlohmann",
+            "../vendor/cpp-httplib"]
+deps = [
+    "common/llama-common",
+    "src/llama",
+]
+cxx-standard = "c++17"
+warnings = "none"
+
+[target.llama-bench]
+template = "tool"
+sources = ["llama-bench.cpp", "main.cpp"]
+
+# The same template serves every tool:
+# [target.llama-cli]
+# template = "tool"
+# sources = ["cli.cpp", "main.cpp", "cli-client.cpp", "cli-context.cpp"]
+#
+# [target.llama-quantize]
+# template = "tool"
+# sources = ["quantize.cpp"]
+#
+# [target.llama-perplexity]
+# template = "tool"
+# sources = ["perplexity.cpp"]

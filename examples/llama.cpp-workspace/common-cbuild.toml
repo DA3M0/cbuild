@@ -1,0 +1,38 @@
+# ============================================================
+# common — utility library (place at common/cbuild.toml)
+# ============================================================
+# Uses templates to share configuration between tool targets.
+
+[project]
+name = "common"
+
+[target.llama-common]
+type = "static"
+sources = [
+    "common.cpp",
+    "arg.cpp",
+    "base64.cpp",
+    "build-info.cpp",
+    "chat.cpp",
+    "console.cpp",
+    "debug.cpp",
+    "download.cpp",
+    "grammar-parser.cpp",
+    "hf-cache.cpp",
+    "json-schema-to-grammar.cpp",
+    "log.cpp",
+    "ngram-cache.cpp",
+    "regex-partial.cpp",
+    "sampling.cpp",
+    "speculative.cpp",
+    "unicode.cpp",
+]
+includes = ["../common", ".", "../vendor/nlohmann", "../vendor/cpp-httplib"]
+private-includes = ["../vendor", "../vendor/stb"]
+deps = ["src/llama"]
+cxx-standard = "c++17"
+
+    [[target.llama-common.overrides]]
+    # vendored headers produce warnings
+    sources = ["console.cpp", "json-schema-to-grammar.cpp"]
+    warnings = "none"

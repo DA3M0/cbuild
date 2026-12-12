@@ -1,0 +1,43 @@
+# ============================================================
+# llama.cpp — workspace root
+# ============================================================
+# Pure workspace root: no targets of its own, just members + profiles.
+# Members are directories containing their own cbuild.toml.
+
+[workspace]
+members = [
+    "ggml/src",
+    "src",
+    "common",
+    "vendor/cpp-httplib",
+    "vendor/hash",
+    "tools/cli",
+    "tools/server",
+    "tools/llama-bench",
+    "tools/quantize",
+    "tools/perplexity",
+]
+
+[project]
+name = "llama.cpp"
+version = "0.1.0"
+default-target = "tools/cli/llama-cli"
+
+[profile.debug]
+cxx-standard = "c++17"
+c-standard = "c11"
+flags = ["-O0", "-g", "-Wall"]
+
+[profile.release]
+cxx-standard = "c++17"
+c-standard = "c11"
+flags = ["-O3", "-DNDEBUG", "-march=native"]
+link-flags = ["-march=native"]
+
+[cache]
+enabled = true
+
+# ------------------------------------------------------------
+# Conditional targets are defined in member cbuild.toml files.
+# Enable them with: cbuild build --features cuda
+# ------------------------------------------------------------

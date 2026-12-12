@@ -1,0 +1,56 @@
+# ============================================================
+# llama — main inference library (place at src/cbuild.toml)
+# ============================================================
+# Depends on ggml; produces static lib + shared with ABI versioning.
+
+[project]
+name = "src"
+
+[target.llama]
+type = "static"
+sources = [
+    "llama.cpp",
+    "llama-adapter.cpp",
+    "llama-arch.cpp",
+    "llama-batch.cpp",
+    "llama-chat.cpp",
+    "llama-context.cpp",
+    "llama-cparams.cpp",
+    "llama-grammar.cpp",
+    "llama-graph.cpp",
+    "llama-hparams.cpp",
+    "llama-io.cpp",
+    "llama-kv-cache.cpp",
+    "llama-memory.cpp",
+    "llama-mmap.cpp",
+    "llama-model.cpp",
+    "llama-model-loader.cpp",
+    "llama-quant.cpp",
+    "llama-sampling.cpp",
+    "llama-vocab.cpp",
+]
+includes = ["../include"]
+private-includes = ["models", "unicode"]
+deps = ["ggml/ggml-base"]
+cxx-standard = "c++17"
+
+[target.llama-shared]
+type = "shared"
+abi-version = "1"
+sources = [
+    "llama.cpp",
+    "llama-adapter.cpp",
+    "llama-arch.cpp",
+    "llama-batch.cpp",
+    "llama-chat.cpp",
+    "llama-context.cpp",
+]
+includes = ["../include"]
+private-includes = ["models", "unicode"]
+deps = ["ggml/ggml-base"]
+cxx-standard = "c++17"
+
+# Model architecture implementations (one file per arch)
+    [[target.llama.overrides]]
+    sources = ["models/**.cpp"]
+    cxx-standard = "c++17"

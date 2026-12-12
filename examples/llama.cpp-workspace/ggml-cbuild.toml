@@ -1,0 +1,77 @@
+# ============================================================
+# ggml — tensor library kernel (place at ggml/cbuild.toml)
+# ============================================================
+# C/C++ mixed, OpenMP threading, platform-conditional SIMD backends.
+# This is the most complex target in the project.
+
+[project]
+name = "ggml"
+
+[templates.ggml-common]
+type = "static"
+includes = ["include", "src", "src/ggml-cpu", "src/ggml-cpu/arch/x86"]
+defines = ["GGML_USE_OPENMP", "_GNU_SOURCE"]
+links = ["m", "dl", "pthread"]
+warnings = "none"
+
+[target.ggml-base]
+type = "static"
+sources = [
+    "src/ggml.c",
+    "src/ggml.cpp",
+    "src/ggml-alloc.c",
+    "src/ggml-backend.cpp",
+    "src/ggml-backend-meta.cpp",
+    "src/ggml-opt.cpp",
+    "src/ggml-threading.cpp",
+    "src/ggml-quants.c",
+    "src/gguf.cpp",
+]
+includes = ["include", "src"]
+
+[target.ggml]
+template = "ggml-common"
+sources = [
+    "src/ggml.c",
+    "src/ggml-alloc.c",
+    "src/ggml-backend.cpp",
+    "src/ggml-backend-meta.cpp",
+    "src/ggml-backend-reg.cpp",
+    "src/ggml-quants.c",
+    "src/gguf.cpp",
+    "src/ggml-threading.cpp",
+    # CPU backend (conditional on no other backend being selected)
+    "src/ggml-cpu/ggml-cpu.c",
+    "src/ggml-cpu/ggml-cpu.cpp",
+    "src/ggml-cpu/binary-ops.cpp",
+    "src/ggml-cpu/unary-ops.cpp",
+    "src/ggml-cpu/ops.cpp",
+    "src/ggml-cpu/vec.cpp",
+    "src/ggml-cpu/quants.c",
+    "src/ggml-cpu/repack.cpp",
+    "src/ggml-cpu/traits.cpp",
+    "src/ggml-cpu/hbm.cpp",
+    # x86 SIMD (condition on architecture)
+    "src/ggml-cpu/arch/x86/quants.c",
+    "src/ggml-cpu/arch/x86/repack.cpp",
+]
+flags = ["-fopenmp", "-fPIC"]
+link-flags = ["-fopenmp"]
+
+    [[target.ggml.overrides]]
+    # AMX support: disable warnings for vendored intrinsics
+    sources = ["src/ggml-cpu/amx/**.cpp"]
+    warnings = "none"
+
+# CUDA backend: only with --features cuda
+[backend.cuda]
+platforms = ["linux"]
+features = ["cuda"]
+
+# The CUDA backend target would go in a separate member or here:
+# [target.ggml-cuda]
+# type = "static"
+# platforms = ["linux"]
+# features = ["cuda"]
+# sources = ["src/ggml-cuda/**.cu"]
+# includes = ["/usr/local/cuda/include"]

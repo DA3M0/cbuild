@@ -1,0 +1,56 @@
+# ============================================================
+# server — HTTP server with codegen + install (tools/server/cbuild.toml)
+# ============================================================
+# Custom target generates chat template parser code; work-dir relative
+# to this member's directory; install via cbuild install.
+
+[project]
+name = "tools/server"
+
+[templates.server-lib]
+type = "executable"
+includes = [
+    "../common", "../src", "../include", "../tools/mtmd",
+    "../vendor/nlohmann", "../vendor/cpp-httplib", "../vendor/hash",
+    "public",
+]
+deps = [
+    "common/llama-common",
+    "src/llama",
+    "tools/mtmd/mtmd",
+]
+cxx-standard = "c++17"
+warnings = "none"
+
+# Codegen: generate chat template parser
+[target.gen-chat-templates]
+type = "custom"
+command = ["python3", "generate-chat-templates.py"]
+inputs = ["../../models/*.jinja"]
+outputs = ["public/chat-templates.h"]
+work-dir = "."
+
+[target.llama-server]
+template = "server-lib"
+sources = [
+    "server.cpp",
+    "server-http.cpp",
+    "server-models.cpp",
+    "server-service.cpp",
+    "server-task.cpp",
+    "server-queue.cpp",
+    "server-common.cpp",
+    "server-chat.cpp",
+    "server-decision.cpp",
+    "server-context.cpp",
+    "server-realtime.cpp",
+    "server-stream.cpp",
+    "server-tools.cpp",
+    "server-mcp.cpp",
+    "server-schema.cpp",
+    "server-slot-sched.cpp",
+    "server-connect.cpp",
+]
+deps = ["gen-chat-templates"]
+install = true
+link-flags = ["-pthread"]

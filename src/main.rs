@@ -1,6 +1,7 @@
 //! cbuild: a declarative, package-manager-free build system for C/C++ on Linux.
 
 mod build;
+mod cache;
 mod cli;
 mod cmake;
 mod config;
@@ -54,6 +55,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             profile,
             verbose,
             jobs,
+            cache,
         } => {
             build::cmd_build(
                 Path::new("."),
@@ -62,6 +64,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
                 verbose,
                 jobs_value(jobs),
                 cancelled,
+                cache,
             )?;
             Ok(())
         }
@@ -71,6 +74,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             verbose,
             args,
             jobs,
+            cache,
         } => build::cmd_run(
             Path::new("."),
             target.as_deref(),
@@ -79,11 +83,13 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
             verbose,
             jobs_value(jobs),
             cancelled,
+            cache,
         ),
         Command::Test {
             profile,
             verbose,
             jobs,
+            cache,
         } => {
             let summary = build::cmd_test(
                 Path::new("."),
@@ -91,6 +97,7 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
                 verbose,
                 jobs_value(jobs),
                 cancelled,
+                cache,
             )?;
             if summary.failed > 0 {
                 std::process::exit(1);
@@ -99,6 +106,22 @@ fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()
         }
         Command::Compiledb { profile } => build::cmd_compiledb(Path::new("."), &profile),
         Command::Graph { dot } => build::cmd_graph(Path::new("."), dot),
+        Command::Install {
+            profile,
+            prefix,
+            verbose,
+            jobs,
+        } => {
+            build::cmd_install(
+                Path::new("."),
+                &profile,
+                &prefix,
+                verbose,
+                jobs_value(jobs),
+                cancelled,
+            )?;
+            Ok(())
+        }
         Command::Clean { profile, all } => build::cmd_clean(Path::new("."), &profile, all),
     }
 }

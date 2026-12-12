@@ -41,6 +41,8 @@ pub struct Node {
     pub input_files: Vec<PathBuf>,
     /// Declared output files (custom command nodes), checked for existence.
     pub output_files: Vec<PathBuf>,
+    /// Working directory override (custom nodes with `work-dir`).
+    pub cwd: Option<PathBuf>,
 }
 
 /// Expand the target closure into a fully resolved, dependency-first plan.
@@ -132,6 +134,7 @@ pub fn plan(
                 dep_file: None,
                 input_files: c.inputs.iter().map(PathBuf::from).collect(),
                 output_files: c.outputs.iter().map(PathBuf::from).collect(),
+                cwd: c.work_dir.as_ref().map(|d| root.join(d)),
             });
             custom_nodes.insert(name.as_str(), nodes.len() - 1);
             final_node.insert(name.as_str(), nodes.len() - 1);
@@ -140,14 +143,22 @@ pub fn plan(
         }
 
         let compile_t = def.compile();
-        let (sources, warnings, own_includes, own_defines) = match def {
+        let (sources, warnings, own_includes, own_defines, own_private) = match def {
             TargetDef::Executable(t) | TargetDef::Static(t) | TargetDef::Shared(t) => {
                 let sources = expand_sources(root, &t.sources)
                     .with_context(|| format!("target `{name}`: failed to expand sources"))?;
-                (Some(sources), t.warnings, &t.includes, &t.defines)
+                let includes: Vec<String> = t.includes.iter()
+                    .chain(t.private_includes.iter())
+                    .cloned()
+                    .collect();
+                let defines: Vec<String> = t.defines.iter()
+                    .chain(t.private_defines.iter())
+                    .cloned()
+                    .collect();
+                (Some(sources), t.warnings, includes, defines, t.private_links.clone())
             }
             TargetDef::Interface(_) => {
-                (None, config::WarningLevel::Basic, &Vec::new(), &Vec::new())
+                (None, config::WarningLevel::Basic, Vec::new(), Vec::new(), Vec::new())
             }
             TargetDef::Custom(_) => unreachable!("handled above"),
         };
@@ -300,6 +311,7 @@ pub fn plan(
                     dep_file: Some(dep_out),
                     input_files: Vec::new(),
                     output_files: Vec::new(),
+                    cwd: None,
                 });
                 compile_nodes.push(nodes.len() - 1);
             }
@@ -329,6 +341,7 @@ pub fn plan(
                     }
                 }
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
+                args.extend(private_link_flags(&order, name, config, &own_private));
                 args.extend(links.iter().cloned());
                 if has_shared {
                     args.push("-Wl,-rpath,$ORIGIN".to_owned());
@@ -348,6 +361,7 @@ pub fn plan(
                     dep_file: None,
                     input_files: Vec::new(),
                     output_files: Vec::new(),
+                    cwd: None,
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
@@ -366,6 +380,7 @@ pub fn plan(
                     dep_file: None,
                     input_files: Vec::new(),
                     output_files: Vec::new(),
+                    cwd: None,
                 });
                 final_node.insert(name.as_str(), nodes.len() - 1);
             }
@@ -397,6 +412,7 @@ pub fn plan(
                     args.push(format!("-L{dir}"));
                 }
                 args.extend(closure_link_inputs(&order, name, config, &build_dir));
+                args.extend(private_link_flags(&order, name, config, &own_private));
                 args.extend(links.iter().cloned());
                 if has_shared {
                     args.push("-Wl,-rpath,$ORIGIN".to_owned());
@@ -416,6 +432,7 @@ pub fn plan(
                     dep_file: None,
                     input_files: Vec::new(),
                     output_files: Vec::new(),
+                    cwd: None,
                 });
                 let link_idx = nodes.len() - 1;
 
@@ -436,6 +453,7 @@ pub fn plan(
                         dep_file: None,
                         input_files: Vec::new(),
                         output_files: Vec::new(),
+                        cwd: None,
                     });
                     final_node.insert(name.as_str(), nodes.len() - 1);
                 } else {
@@ -479,6 +497,29 @@ fn node_output(node: &Node) -> String {
         .expect("compile nodes always have an output")
         .display()
         .to_string()
+}
+
+
+/// Private `-l` flags for a link step: the target's own private links plus
+/// private links of static dependencies in the closure (static archives do
+/// not link, so their private dependencies surface at the final link —
+/// CMake's LINK_ONLY behavior).
+fn private_link_flags(
+    order: &[String],
+    target: &str,
+    config: &Config,
+    own_private: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = own_private.iter().map(|l| format!("-l{l}")).collect();
+    for name in order.iter().rev() {
+        if name == target {
+            continue;
+        }
+        if let TargetDef::Static(t) = &config.target[name] {
+            out.extend(t.private_links.iter().map(|l| format!("-l{l}")));
+        }
+    }
+    dedup(out)
 }
 
 /// Archive/shared inputs of every dependency target, dependents first
@@ -1038,5 +1079,73 @@ includes = ["gen"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("no source include patterns"), "got: {err}");
+    }
+
+    #[test]
+    fn private_includes_are_not_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "cbuild.toml", r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["core"]
+
+[target.core]
+type = "static"
+sources = ["lib/**.cpp"]
+includes = ["include"]
+private-includes = ["internal"]
+"#);
+        write(dir.path(), "src/main.cpp", "");
+        write(dir.path(), "lib/core.cpp", "");
+
+        let (resolved, tc) = fixture_load(dir.path());
+        let plan = graph_plan(&resolved, dir.path(), &tc, "app", "debug").unwrap();
+
+        // app's compile unit gets only core's public include
+        let app = plan.nodes.iter().find(|n| n.label.contains("src/main.cpp")).unwrap();
+        assert!(app.args.contains(&"-Iinclude".to_owned()), "{:?}", app.args);
+        assert!(
+            !app.args.contains(&"-Iinternal".to_owned()),
+            "private include must not leak: {:?}",
+            app.args
+        );
+
+        // core's own units get both
+        let core = plan.nodes.iter().find(|n| n.label.contains("lib/core.cpp")).unwrap();
+        assert!(core.args.contains(&"-Iinclude".to_owned()));
+        assert!(core.args.contains(&"-Iinternal".to_owned()));
+    }
+
+    #[test]
+    fn private_links_reach_own_link_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "cbuild.toml", r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+deps = ["core"]
+
+[target.core]
+type = "static"
+sources = ["lib/**.cpp"]
+private-links = ["m"]
+"#);
+        write(dir.path(), "src/main.cpp", "");
+        write(dir.path(), "lib/core.cpp", "");
+
+        let (resolved, tc) = fixture_load(dir.path());
+        let plan = graph_plan(&resolved, dir.path(), &tc, "app", "debug").unwrap();
+        // static lib's private links surface at the final link (LINK_ONLY)
+        let link = plan.nodes.last().unwrap();
+        assert!(link.args.contains(&"-lm".to_owned()), "{:?}", link.args);
     }
 }

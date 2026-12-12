@@ -12,7 +12,7 @@ use thiserror::Error;
 
 #[allow(unused_imports)]
 pub use model::{
-    CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, SourceOverride,
+    Cache, CStandard, CompileTarget, Config, CustomTarget, CxxStandard, Profile, SourceOverride,
     TargetDef, Toolchain, WarningLevel,
 };
 

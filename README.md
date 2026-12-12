@@ -57,6 +57,7 @@ cargo build --release
 | `cbuild test [pattern]` | Build & run all `test = true` executables |
 | `cbuild compiledb [-p profile]` | Generate `compile_commands.json` (clangd ready) |
 | `cbuild graph [--dot]` | Dependency graph (tree / Graphviz DOT) |
+| `cbuild install [-p prof] [--prefix dir]` | Install built targets |
 | `cbuild clean [-p profile] [--all]` | Clean outputs |
 
 ## Configuration

@@ -47,6 +47,9 @@ pub enum Command {
         /// Number of parallel jobs (defaults to CPU count)
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
+        /// Enable the local compile cache (or [cache] in cbuild.toml)
+        #[arg(long)]
+        cache: bool,
     },
     /// Build and run a target, passing extra arguments to it
     Run {
@@ -64,6 +67,9 @@ pub enum Command {
         /// Number of parallel jobs (defaults to CPU count)
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
+        /// Enable the local compile cache (or [cache] in cbuild.toml)
+        #[arg(long)]
+        cache: bool,
     },
     /// Build and run all executable targets marked test = true
     Test {
@@ -76,6 +82,9 @@ pub enum Command {
         /// Number of parallel jobs (defaults to CPU count)
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
+        /// Enable the local compile cache (or [cache] in cbuild.toml)
+        #[arg(long)]
+        cache: bool,
     },
     /// Generate compile_commands.json for editor tooling
     Compiledb {
@@ -88,6 +97,22 @@ pub enum Command {
         /// Emit a Graphviz DOT graph instead of plain text
         #[arg(long)]
         dot: bool,
+    },
+    /// Install built targets into a prefix
+    Install {
+        /// Build profile used for the installed targets
+        #[arg(short, long, default_value = "release")]
+        profile: String,
+        /// Installation prefix (binaries to <prefix>/bin, libraries to
+        /// <prefix>/lib, headers to <prefix>/include)
+        #[arg(long, default_value = "/usr/local")]
+        prefix: String,
+        /// Print full commands instead of short labels
+        #[arg(short, long)]
+        verbose: bool,
+        /// Number of parallel jobs (defaults to CPU count)
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
     },
     /// Remove build outputs
     Clean {

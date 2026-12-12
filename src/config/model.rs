@@ -14,6 +14,8 @@ pub struct Config {
     pub profile: BTreeMap<String, Profile>,
     #[serde(default)]
     pub target: BTreeMap<String, TargetDef>,
+    #[serde(default)]
+    pub cache: Cache,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -217,6 +219,26 @@ pub struct CompileTarget {
     /// Library search paths, emitted as `-L` before `links`.
     #[serde(default)]
     pub link_dirs: Vec<String>,
+    /// Includes used by this target's own compilation but NOT propagated
+    /// to dependents.
+    #[serde(default)]
+    pub private_includes: Vec<String>,
+    /// Defines used by this target's own compilation but NOT propagated.
+    #[serde(default)]
+    pub private_defines: Vec<String>,
+    /// Libraries linked into this target but not propagated: on executables
+    /// and shared libraries they end at this target's link step; on static
+    /// libraries they are still required by the final link (mirrors CMake's
+    /// LINK_ONLY behavior for static archives).
+    #[serde(default)]
+    pub private_links: Vec<String>,
+    /// Install this target's artifacts with `cbuild install`.
+    #[serde(default)]
+    pub install: bool,
+    /// Header directories to install under `<prefix>/include` (relative
+    /// structure preserved).
+    #[serde(default)]
+    pub install_headers: Vec<String>,
     /// Per-profile overrides, applied only when that profile is built.
     #[serde(default)]
     pub profile: BTreeMap<String, ProfileOverride>,
@@ -262,6 +284,20 @@ pub struct SourceOverride {
     pub cxx_standard: Option<CxxStandard>,
 }
 
+/// Local artifact cache: compile outputs are stored keyed by their node
+/// fingerprint so rebuilds after profile switches or branch changes can
+/// reuse them without invoking the compiler.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Cache {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Cache directory. `~` expands to the home directory; empty resolves
+    /// to `$XDG_CACHE_HOME/cbuild` or `~/.cache/cbuild`.
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CustomTarget {
@@ -276,4 +312,8 @@ pub struct CustomTarget {
     pub includes: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
+    /// Working directory for the command, relative to the project root
+    /// (defaults to the project root).
+    #[serde(default)]
+    pub work_dir: Option<String>,
 }

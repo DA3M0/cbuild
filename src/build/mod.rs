@@ -1,6 +1,6 @@
 //! Build orchestration: resolves configuration into a `graph::Plan` and
 //! drives execution; also hosts the `test`/`compiledb`/`clean` commands.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -14,9 +14,11 @@ use crate::graph;
 pub struct BuildSummary {
     pub rebuilt: usize,
     pub reused: usize,
+    pub cached: usize,
 }
 
 /// Build one target: plan the DAG, run it, update fingerprint state.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_build(
     root: &Path,
     target_arg: Option<&str>,
@@ -24,6 +26,7 @@ pub fn cmd_build(
     verbose: bool,
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
+    cache_flag: bool,
 ) -> Result<BuildSummary> {
     let resolved = config::load(root)?;
     let profile = resolve_profile(&resolved, profile_name)?.clone();
@@ -41,6 +44,7 @@ pub fn cmd_build(
             return Ok(BuildSummary {
                 rebuilt: 0,
                 reused: 0,
+                cached: 0,
             });
         }
         TargetDef::Custom(_) => {}
@@ -66,16 +70,32 @@ pub fn cmd_build(
     std::fs::create_dir_all(&state_dir)?;
     let state = crate::state::State::open(&state_dir.join("state"))?;
 
-    let summary = schedule::run_dag(root, &plan, &state, jobs, verbose, cancel)?;
+    // Cache: CLI flag or [cache] in cbuild.toml enables it.
+    let cache_enabled = cache_flag || resolved.config.cache.enabled;
+    let cache_dir = if cache_enabled {
+        crate::cache::resolve_dir(resolved.config.cache.dir.as_deref())
+    } else {
+        None
+    };
+
+    let summary = schedule::run_dag(root, &plan, &state, jobs, verbose, cancel, cache_dir.as_deref())?;
 
     println!(
-        "Built `{}` ({} rebuilt, {} reused, profile {profile_name})",
-        plan.target, summary.rebuilt, summary.reused
+        "Built `{}` ({} rebuilt, {} reused{}, profile {profile_name})",
+        plan.target,
+        summary.rebuilt,
+        summary.reused,
+        if summary.cached > 0 {
+            format!(", {} from cache", summary.cached)
+        } else {
+            String::new()
+        }
     );
     Ok(summary)
 }
 
 /// Build and run an executable target, forwarding arguments after `--`.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_run(
     root: &Path,
     target_arg: Option<&str>,
@@ -84,6 +104,7 @@ pub fn cmd_run(
     verbose: bool,
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
+    cache_flag: bool,
 ) -> Result<()> {
     {
         let resolved = config::load(root)?;
@@ -101,7 +122,7 @@ pub fn cmd_run(
         }
     }
 
-    cmd_build(root, target_arg, profile_name, verbose, jobs, cancel)?;
+    cmd_build(root, target_arg, profile_name, verbose, jobs, cancel, cache_flag)?;
 
     let binary = {
         let resolved = config::load(root)?;
@@ -193,6 +214,167 @@ fn resolve_target(resolved: &Resolved, target_arg: Option<&str>) -> Result<Strin
     }
 }
 
+
+/// Build every target marked `install = true` and copy its artifacts into
+/// the prefix: executables to `<prefix>/bin`, static/shared libraries to
+/// `<prefix>/lib` (ABI-versioned names and dev symlinks preserved), and
+/// declared header directories to `<prefix>/include`.
+pub fn cmd_install(
+    root: &Path,
+    profile_name: &str,
+    prefix: &str,
+    verbose: bool,
+    jobs: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let resolved = config::load(root)?;
+    resolve_profile(&resolved, profile_name)?;
+
+    let installable: Vec<String> = resolved
+        .config
+        .target
+        .iter()
+        .filter(|(_, def)| {
+            def.compile()
+                .is_some_and(|c| c.install || !c.install_headers.is_empty())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    if installable.is_empty() {
+        println!("no installable targets (mark targets with `install = true`)");
+        return Ok(());
+    }
+
+    let prefix_path = PathBuf::from(prefix);
+    let bin_dir = prefix_path.join("bin");
+    let lib_dir = prefix_path.join("lib");
+    let include_dir = prefix_path.join("include");
+    for dir in [&bin_dir, &lib_dir, &include_dir] {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+
+    for name in &installable {
+        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel, false)?;
+    }
+
+    for name in &installable {
+        let def = &resolved.config.target[name];
+        let Some(compile) = def.compile() else { continue };
+        let build_dir = root.join("build").join(profile_name);
+
+        match def {
+            TargetDef::Executable(_) => {
+                let src = build_dir.join(name);
+                let dst = bin_dir.join(name);
+                copy_artifact(&src, &dst)?;
+                println!("installed {dst:?}");
+            }
+            TargetDef::Static(_) => {
+                let src = build_dir.join(format!("lib{name}.a"));
+                let dst = lib_dir.join(format!("lib{name}.a"));
+                copy_artifact(&src, &dst)?;
+                println!("installed {dst:?}");
+            }
+            TargetDef::Shared(t) => {
+                let versioned = match &t.abi_version {
+                    Some(abi) => format!("lib{name}.so.{abi}"),
+                    None => format!("lib{name}.so"),
+                };
+                let src = build_dir.join(&versioned);
+                let dst = lib_dir.join(&versioned);
+                copy_artifact(&src, &dst)?;
+                println!("installed {dst:?}");
+                if t.abi_version.is_some() {
+                    let dev = lib_dir.join(format!("lib{name}.so"));
+                    // relative symlink target: the versioned file sits alongside
+                    reinstall_symlink(&versioned, &dev)?;
+                    println!("installed {dev:?} -> {versioned}");
+                }
+            }
+            TargetDef::Interface(_) | TargetDef::Custom(_) => {}
+        }
+
+        for header_dir in &compile.install_headers {
+            let src_root = root.join(header_dir);
+            copy_tree(&src_root, &include_dir)?;
+            println!("installed headers {header_dir:?} -> {include_dir:?}");
+        }
+    }
+
+    println!(
+        "installed {} target(s) to {}",
+        installable.len(),
+        prefix_path.display()
+    );
+    Ok(())
+}
+
+/// Copy a file only when the source is newer (or destination missing).
+fn copy_artifact(src: &Path, dst: &Path) -> Result<()> {
+    let do_copy = match std::fs::metadata(dst) {
+        Ok(dst_meta) => {
+            let src_meta = std::fs::metadata(src)
+                .with_context(|| format!("failed to read {}", src.display()))?;
+            let src_time = src_meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let dst_time = dst_meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            src_time > dst_time
+        }
+        Err(_) => true,
+    };
+    if do_copy {
+        std::fs::copy(src, dst)
+            .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Create (or replace) a symlink pointing at `target_name` (relative, same
+/// directory as `link`).
+fn reinstall_symlink(target_name: &str, link: &Path) -> Result<()> {
+    let _ = std::fs::remove_file(link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target_name, link)
+        .with_context(|| format!("failed to symlink {}", link.display()))?;
+    Ok(())
+}
+
+/// Recursively copy `dir`'s files into `dst_root`, preserving structure.
+fn copy_tree(dir: &Path, dst_root: &Path) -> Result<()> {
+    for entry in walk(dir)? {
+        let rel_path = entry.strip_prefix(dir).unwrap();
+        let dst = dst_root.join(rel_path);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        copy_artifact(&entry, &dst)?;
+    }
+    Ok(())
+}
+
+/// Collect all files under `dir` recursively.
+fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("failed to read {}", dir.display()))?
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out)?;
+            } else {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    visit(dir, &mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +388,7 @@ mod tests {
             false,
             4,
             &std::sync::atomic::AtomicBool::new(false),
+            false,
         )
     }
 
@@ -624,6 +807,7 @@ sources = ["plain/**.cpp"]
             false,
             4,
             &std::sync::atomic::AtomicBool::new(false),
+            false,
         )
         .unwrap();
         assert_eq!((summary.passed, summary.failed), (1, 0));
@@ -654,6 +838,7 @@ test = true
             false,
             4,
             &std::sync::atomic::AtomicBool::new(false),
+            false,
         )
         .unwrap();
         assert_eq!((summary.passed, summary.failed), (0, 1));
@@ -835,6 +1020,83 @@ sources = ["src/**.cpp"]
         assert!(root.join("build/debug/app").is_file());
     }
 
+    #[test]
+    fn install_copies_binaries_and_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let prefix = root.join("prefix");
+    write(
+        root,
+        "cbuild.toml",
+        r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+install = true
+
+[target.core]
+type = "static"
+sources = ["lib/**.cpp"]
+install = true
+install-headers = ["include"]
+"#);
+    write(root, "src/main.cpp", "int main() { return 0; }\n");
+    write(root, "lib/core.cpp", "int core() { return 1; }\n");
+    write(root, "include/core.h", "#pragma once\n");
+
+    cmd_install(root, "debug", prefix.to_str().unwrap(), false, 4,
+        &std::sync::atomic::AtomicBool::new(false)).unwrap();
+
+    assert!(prefix.join("bin/app").is_file());
+    assert!(prefix.join("lib/libcore.a").is_file());
+    assert!(prefix.join("include/core.h").is_file());
+    }
+
+    #[test]
+    fn cache_survives_build_dir_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache_dir = root.join("cache");
+    write(
+        root,
+        "cbuild.toml",
+        r#"
+[project]
+name = "demo"
+default-target = "app"
+
+[cache]
+enabled = true
+
+[target.app]
+type = "executable"
+sources = ["src/**.cpp"]
+"#);
+    // patch cache dir via env-independent path: use relative dir
+    let manifest = root.join("cbuild.toml");
+    let text = fs::read_to_string(&manifest).unwrap().replace(
+        "enabled = true",
+        &format!("enabled = true\ndir = \"{}\"",
+                 cache_dir.to_string_lossy().replace('\\', "\\")),
+    );
+    fs::write(&manifest, text).unwrap();
+    write(root, "src/main.cpp", "int main() { return 0; }\n");
+
+    let summary = build(root, None, "debug").unwrap();
+    assert_eq!(summary.rebuilt, 2);
+    assert_eq!(summary.cached, 0);
+
+    // wipe the entire build dir: everything must come from cache
+    fs::remove_dir_all(root.join("build")).unwrap();
+    let summary = build(root, None, "debug").unwrap();
+    assert_eq!(summary.rebuilt, 1, "only link reruns: {summary:?}");
+    assert_eq!(summary.cached, 1, "object must come from cache");
+    assert!(root.join("build/debug/app").is_file());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,6 +1112,7 @@ pub fn cmd_test(
     verbose: bool,
     jobs: usize,
     cancel: &std::sync::atomic::AtomicBool,
+    cache_flag: bool,
 ) -> Result<TestSummary> {
     let resolved = config::load(root)?;
     resolve_profile(&resolved, profile_name)?;
@@ -884,7 +1147,7 @@ pub fn cmd_test(
     let mut passed = 0;
     let mut failed = 0;
     for name in &runnable {
-        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel)?;
+        cmd_build(root, Some(name), profile_name, verbose, jobs, cancel, cache_flag)?;
         let binary = root.join("build").join(profile_name).join(name);
         println!("     Running `{name}`");
         let status = Command::new(&binary)

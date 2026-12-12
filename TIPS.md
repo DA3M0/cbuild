@@ -117,6 +117,55 @@ alias cbd='cbuild build -v'
 alias cbrd='cbuild build -p release'
 ```
 
+### Visibility (PUBLIC/PRIVATE)
+
+```toml
+[target.lib]
+includes = ["include"]              # public: propagated to dependents
+private-includes = ["src/internal"] # private: own compilation only
+private-links = ["m"]               # linked into this target only
+                                    # (static libs: surfaces at final link)
+```
+
+### Install
+
+```toml
+[target.app]
+type = "executable"
+install = true                      # installs binary to <prefix>/bin
+
+[target.lib]
+type = "static"
+install = true
+install-headers = ["include"]       # headers to <prefix>/include
+```
+
+```sh
+cbuild install --prefix ~/.local
+```
+
+### Compile Cache
+
+```toml
+[cache]
+enabled = true
+# dir = "~/.cache/cbuild"  # default
+```
+
+or per-invocation: `cbuild build --cache`. Objects are keyed by their full
+fingerprint (command + sources + headers + compiler version), so a cache hit
+is byte-identical to compiling. Survives `cbuild clean`, profile switches,
+and works across projects with identical inputs.
+
+### Custom Command Working Directory
+
+```toml
+[target.gen]
+type = "custom"
+command = ["./generate.sh"]
+work-dir = "tools"                  # relative to project root
+```
+
 ### Resources
 
 - [GitHub Repository](https://github.com/DA3M0/cbuild)

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::executor::{self, Job};
 use crate::graph::{self, Plan};
@@ -43,12 +43,14 @@ pub fn run_dag(
     jobs: usize,
     verbose: bool,
     cancel: &AtomicBool,
+    cache_dir: Option<&Path>,
 ) -> Result<BuildSummary> {
     let n = plan.nodes.len();
     if n == 0 {
         return Ok(BuildSummary {
             rebuilt: 0,
             reused: 0,
+            cached: 0,
         });
     }
 
@@ -70,6 +72,7 @@ pub fn run_dag(
         counters: Mutex::new(BuildSummary {
             rebuilt: 0,
             reused: 0,
+            cached: 0,
         }),
         failure: Mutex::new(None),
         indegree: Mutex::new(indegree),
@@ -87,7 +90,7 @@ pub fn run_dag(
         let ctx_ref = &ctx;
         for _ in 0..jobs {
             let shared = &shared;
-            scope.spawn(move || worker(ctx_ref, shared, dependents_ref));
+            scope.spawn(move || worker(ctx_ref, cache_dir, shared, dependents_ref));
         }
 
         // Wait for completion or an early stop.
@@ -120,7 +123,12 @@ struct Ctx<'a> {
     cancel: &'a AtomicBool,
 }
 
-fn worker(ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) {
+fn worker(
+    ctx: &Ctx,
+    cache_dir: Option<&Path>,
+    shared: &Shared,
+    dependents: &[Vec<usize>],
+) {
     loop {
         // Claim a ready node, or exit.
         let idx = {
@@ -140,7 +148,7 @@ fn worker(ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) {
         };
         let Some(idx) = idx else { return };
 
-        if let Err(err) = process(idx, ctx, shared, dependents) {
+        if let Err(err) = process(idx, ctx, cache_dir, shared, dependents) {
             let mut failure = shared.failure.lock().unwrap();
             if failure.is_none() {
                 *failure = Some(err.to_string());
@@ -151,7 +159,13 @@ fn worker(ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) {
     }
 }
 
-fn process(idx: usize, ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) -> Result<()> {
+fn process(
+    idx: usize,
+    ctx: &Ctx,
+    cache_dir: Option<&Path>,
+    shared: &Shared,
+    dependents: &[Vec<usize>],
+) -> Result<()> {
     let root = ctx.root;
     let node = &ctx.plan.nodes[idx];
     let entry = ctx.state.get(&node.key)?;
@@ -200,6 +214,44 @@ fn process(idx: usize, ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) ->
         return Ok(());
     }
 
+    // Compile-node cache: a fingerprint miss can still be served from the
+    // artifact cache without invoking the compiler.
+    if let (Some(cache_dir), Some(source)) = (cache_dir, &node.source)
+        && let Some(obj) = &node.output
+    {
+        let tmp_obj = root.join(format!("{}.cbuild-tmp", obj.display()));
+        if crate::cache::fetch(cache_dir, &node.key, &tmp_obj) {
+            let final_obj = root.join(obj);
+            std::fs::rename(&tmp_obj, &final_obj).with_context(|| {
+                format!("failed to install cached {}", final_obj.display())
+            })?;
+
+            let dep_files = node
+                .dep_file
+                .as_ref()
+                .and_then(|df| crate::scan::parse_depfile(&root.join(df)).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            let hash = graph::fingerprint::compile_input_hash(
+                root, &node.key, source, &dep_files,
+            )
+            .expect("source just hashed");
+            ctx.state.put(
+                &node.key,
+                &crate::state::Entry {
+                    input_hash: hash.clone(),
+                    dep_files,
+                },
+            )?;
+            shared.fingerprints.lock().unwrap()[idx] = Some(hash);
+            shared.counters.lock().unwrap().cached += 1;
+            finish(idx, shared, dependents);
+            return Ok(());
+        }
+    }
+
     run_node(node, root, ctx.verbose)?;
 
     let hash = if !node.input_files.is_empty() {
@@ -232,6 +284,9 @@ fn process(idx: usize, ctx: &Ctx, shared: &Shared, dependents: &[Vec<usize>]) ->
                         dep_files,
                     },
                 )?;
+                if let (Some(cache_dir), Some(obj)) = (cache_dir, &node.output) {
+                    let _ = crate::cache::store(cache_dir, &node.key, &root.join(obj));
+                }
                 hash
             }
             _ => {
@@ -294,7 +349,7 @@ fn run_node(node: &graph::Node, root: &Path, verbose: bool) -> Result<()> {
         program: node.program.clone(),
         args,
         label: node.label.clone(),
-        cwd: root.to_owned(),
+        cwd: node.cwd.clone().unwrap_or_else(|| root.to_owned()),
     };
     executor::run_job(&job, verbose)?;
 

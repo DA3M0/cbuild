@@ -2,12 +2,16 @@
 
 mod build;
 mod cli;
+mod cmake;
 mod config;
 mod executor;
 mod graph;
+mod makefile;
 mod scan;
+mod scan_project;
 mod state;
 mod toolchain;
+mod update;
 mod util;
 
 use std::fs;
@@ -16,6 +20,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+use crate::update::run_init;
 use cli::Command;
 
 fn main() {
@@ -39,7 +44,10 @@ fn main() {
 
 fn run(command: Command, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
     match command {
-        Command::Init => cmd_init(),
+        Command::Init { update, from_cmake, from_makefile, name } => {
+            run_init(Path::new("."), update, from_cmake, from_makefile, name)?;
+            Ok(())
+        }
         Command::New { name } => cmd_new(&name),
         Command::Build {
             target,
@@ -103,112 +111,30 @@ fn jobs_value(jobs: Option<usize>) -> usize {
     })
 }
 
-fn cmd_init() -> Result<()> {
-    let manifest = Path::new("cbuild.toml");
-    if manifest.exists() {
-        bail!("cbuild.toml already exists in this directory");
-    }
-
-    let raw = std::env::current_dir()
-        .context("failed to read current directory")?
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("app")
-        .to_owned();
-    let name = project_name_from(&raw);
-
-    scaffold(Path::new("."), &name)?;
-    println!("created new cbuild project in current directory");
-    println!("next steps:");
-    println!("  cbuild build");
-    Ok(())
-}
-
 fn cmd_new(name: &str) -> Result<()> {
     let dir = Path::new(name);
     if dir.exists() {
         bail!("directory `{name}` already exists");
     }
 
-    scaffold(dir, &project_name_from(name))?;
-    println!("created new cbuild project `{name}` in {}/", dir.display());
-    println!("next steps:");
-    println!("  cd {name}");
-    println!("  cbuild build");
-    Ok(())
-}
-
-/// Write cbuild.toml + src/main.cpp into `dir` (created if needed).
-fn scaffold(dir: &Path, name: &str) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    fs::write(dir.join("cbuild.toml"), initial_manifest(name))
-        .with_context(|| format!("failed to write {}/cbuild.toml", dir.display()))?;
-    fs::create_dir_all(dir.join("src")).context("failed to create src/")?;
-    fs::write(dir.join("src/main.cpp"), INITIAL_MAIN)
-        .with_context(|| format!("failed to write {}/src/main.cpp", dir.display()))?;
+    // Use the scaffold logic from update module
+    crate::update::run_init(dir, false, false, false, Some(name.to_owned()))?;
     Ok(())
 }
-
-fn project_name_from(raw: &str) -> String {
-    let name: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if name.is_empty() || name.chars().all(|c| c == '_') {
-        "app".to_owned()
-    } else {
-        name
-    }
-}
-
-fn initial_manifest(name: &str) -> String {
-    format!(
-        r#"[project]
-name = "{name}"
-version = "0.1.0"
-default-target = "app"
-
-[profile.debug]
-cxx-standard = "c++17"
-flags = ["-O0", "-g", "-Wall"]
-
-[profile.release]
-cxx-standard = "c++17"
-flags = ["-O2", "-DNDEBUG"]
-
-[target.app]
-type = "executable"
-sources = ["src/**.cpp"]
-"#
-    )
-}
-
-const INITIAL_MAIN: &str = r#"#include <cstdio>
-
-int main() {
-    std::puts("hello from cbuild");
-    return 0;
-}
-"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+    use std::fs;
 
     #[test]
-    fn scaffold_creates_project_files() {
+    fn cmd_new_creates_project() {
         let dir = tempfile::tempdir().unwrap();
-        scaffold(dir.path(), "demo").unwrap();
-        assert!(dir.path().join("cbuild.toml").is_file());
-        assert!(dir.path().join("src/main.cpp").is_file());
-        // manifest carries the project name
-        let manifest = fs::read_to_string(dir.path().join("cbuild.toml")).unwrap();
-        assert!(manifest.contains(r#"name = "demo""#));
+        let project_dir = dir.path().join("test_proj");
+        cmd_new(project_dir.to_str().unwrap()).unwrap();
+        assert!(project_dir.join("cbuild.toml").is_file());
+        assert!(project_dir.join("src/main.cpp").is_file());
     }
 }

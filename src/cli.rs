@@ -14,8 +14,21 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Initialize a new cbuild project in the current directory
-    Init,
+    /// Initialize a new cbuild project in the current directory, or update existing configuration
+    Init {
+        /// Update existing cbuild.toml with current project structure
+        #[arg(long)]
+        update: bool,
+        /// Import configuration from CMakeLists.txt
+        #[arg(long)]
+        from_cmake: bool,
+        /// Import configuration from Makefile
+        #[arg(long)]
+        from_makefile: bool,
+        /// Project name (defaults to directory name)
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Create a new directory and scaffold a cbuild project in it
     New {
         /// Name of the project and its directory

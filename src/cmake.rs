@@ -1,0 +1,290 @@
+//! CMakeLists.txt parser for cbuild configuration extraction.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct CMakeProject {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub cxx_standard: Option<String>,
+    pub targets: Vec<CMakeTarget>,
+    pub include_directories: Vec<PathBuf>,
+    pub compile_definitions: HashMap<String, Option<String>>,
+    pub link_libraries: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct CMakeTarget {
+    pub name: String,
+    pub target_type: CMakeTargetType,
+    pub sources: Vec<PathBuf>,
+    pub include_directories: Vec<PathBuf>,
+    pub compile_definitions: HashMap<String, Option<String>>,
+    pub compile_options: Vec<String>,
+    pub link_libraries: Vec<String>,
+    pub properties: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum CMakeTargetType {
+    Executable,
+    StaticLibrary,
+    SharedLibrary,
+    ModuleLibrary,
+    InterfaceLibrary,
+    Unknown,
+}
+
+impl CMakeTargetType {
+    #[allow(dead_code)]
+    pub fn to_cbuild_type(self) -> &'static str {
+        match self {
+            CMakeTargetType::Executable => "executable",
+            CMakeTargetType::StaticLibrary => "static",
+            CMakeTargetType::SharedLibrary | CMakeTargetType::ModuleLibrary => "shared",
+            CMakeTargetType::InterfaceLibrary => "interface",
+            CMakeTargetType::Unknown => "executable",
+        }
+    }
+}
+
+/// Parse a CMakeLists.txt file and extract project configuration.
+pub fn parse_cmake(path: &Path) -> Result<crate::cmake::CMakeProject> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+
+    let mut project = CMakeProject::default();
+    let lines: Vec<&str> = content.lines().collect();
+
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        i += 1;
+
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+
+        // Handle line continuations
+        let mut full_line = line.to_string();
+        while full_line.ends_with('\\') {
+            full_line.pop();
+            if i >= lines.len() {
+                break;
+            }
+            full_line.push_str(lines[i].trim_start());
+            i += 1;
+        }
+        let line = full_line.trim();
+
+        if let Some((_, args)) = parse_command(line, "project") {
+            parse_project_args(args, &mut project);
+        } else if let Some((_, args)) = parse_command(line, "set") {
+            parse_set_command(args, &mut project);
+        } else if let Some((cmd, args)) =
+            parse_any_command(line, &["add_executable", "add_library"])
+        {
+            if let Some(target) = parse_target(cmd, args) {
+                project.targets.push(target);
+            }
+        } else if let Some((_, args)) = parse_command(line, "include_directories") {
+            for arg in split_cmake_args(args) {
+                let path = PathBuf::from(arg.trim());
+                if !project.include_directories.contains(&path) {
+                    project.include_directories.push(path);
+                }
+            }
+        } else if let Some((_, args)) = parse_command(line, "add_subdirectory") {
+            for arg in split_cmake_args(args) {
+                let sub_path = path.parent().unwrap().join(arg.trim()).join("CMakeLists.txt");
+                if sub_path.exists()
+                    && let Ok(sub_project) = parse_cmake(&sub_path)
+                {
+                        project.targets.extend(sub_project.targets);
+                        project.include_directories.extend(sub_project.include_directories);
+                }
+            }
+        }
+        // target_* command variants are intentionally not parsed: the
+        // add_executable/add_library source lists carry what cbuild needs.
+    }
+
+    Ok(project)
+}
+
+/// Parse add_executable/add_library target
+fn parse_target(cmd: &str, args: &str) -> Option<CMakeTarget> {
+    let args = split_cmake_args(args);
+    if args.is_empty() {
+        return None;
+    }
+
+    let name = args[0].to_string();
+    let target_type = match cmd {
+        "add_executable" => CMakeTargetType::Executable,
+        "add_library" => {
+            if args.len() > 1 {
+                match args[1].to_uppercase().as_str() {
+                    "STATIC" => CMakeTargetType::StaticLibrary,
+                    "SHARED" => CMakeTargetType::SharedLibrary,
+                    "MODULE" => CMakeTargetType::ModuleLibrary,
+                    "INTERFACE" => CMakeTargetType::InterfaceLibrary,
+                    _ => CMakeTargetType::Unknown,
+                }
+            } else {
+                CMakeTargetType::Unknown
+            }
+        }
+        _ => CMakeTargetType::Unknown,
+    };
+
+    let sources_start = if cmd == "add_library" && args.len() > 1 && is_library_type(&args[1]) {
+        2
+    } else {
+        1
+    };
+
+    let mut target = CMakeTarget {
+        name,
+        target_type,
+        sources: Vec::new(),
+        include_directories: Vec::new(),
+        compile_definitions: HashMap::new(),
+        compile_options: Vec::new(),
+        link_libraries: Vec::new(),
+        properties: HashMap::new(),
+    };
+
+    for arg in &args[sources_start..] {
+        target.sources.push(PathBuf::from(arg.trim()));
+    }
+
+    Some(target)
+}
+
+/// Parse a command like `command(args...)` returning (command_name, args_string)
+fn parse_command<'a>(line: &'a str, cmd: &'a str) -> Option<(&'a str, &'a str)> {
+    let prefix = format!("{cmd}(");
+    if line.starts_with(&prefix) && line.ends_with(')') {
+        Some((cmd, &line[prefix.len()..line.len() - 1]))
+    } else {
+        None
+    }
+}
+
+/// Parse any of the given commands
+fn parse_any_command<'a>(line: &'a str, cmds: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    for cmd in cmds {
+        if let Some(result) = parse_command(line, cmd) {
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// Parse project() command arguments
+fn parse_project_args(args: &str, project: &mut CMakeProject) {
+    let args = split_cmake_args(args);
+    if !args.is_empty() {
+        project.name = Some(args[0].to_string());
+    }
+    for arg in args.iter().skip(1) {
+        if arg.starts_with("VERSION") {
+            if let Some(version) = args.iter().skip_while(|a| *a != "VERSION").nth(1) {
+                project.version = Some(version.to_string());
+            }
+        } else if arg == "LANGUAGES" {
+            // Could parse languages
+        }
+    }
+}
+
+/// Parse set() command
+fn parse_set_command(args: &str, project: &mut CMakeProject) {
+    let args = split_cmake_args(args);
+    if args.len() >= 2 {
+        let var = &args[0];
+        let value = &args[1..].join(" ");
+        if var == "CMAKE_CXX_STANDARD" {
+            project.cxx_standard = Some(value.to_string());
+        } else if var == "CMAKE_C_STANDARD" {
+            // Could store C standard
+        }
+    }
+}
+
+fn is_library_type(s: &str) -> bool {
+    matches!(
+        s.to_uppercase().as_str(),
+        "STATIC" | "SHARED" | "MODULE" | "INTERFACE"
+    )
+}
+
+/// Split CMake arguments respecting quoted strings
+fn split_cmake_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for c in s.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            ' ' | '\t' | '\n' if !in_quotes => {
+                if !current.is_empty() {
+                    args.push(current.trim().to_string());
+                    current.clear();
+                }
+            }
+            _ => {
+                current.push(c);
+            }
+        }
+    }
+    if !current.is_empty() {
+        args.push(current.trim().to_string());
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_simple_cmake() {
+        let cmake = r#"
+cmake_minimum_required(VERSION 3.10)
+project(MyProject VERSION 1.0.0 LANGUAGES CXX)
+
+add_executable(myapp src/main.cpp src/utils.cpp)
+add_library(mylib STATIC src/lib.cpp)
+target_include_directories(mylib PUBLIC include)
+target_link_libraries(mylib PUBLIC pthread)
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("CMakeLists.txt"), cmake).unwrap();
+        let project = parse_cmake(&tmp.path().join("CMakeLists.txt")).unwrap();
+        assert_eq!(project.name, Some("MyProject".to_string()));
+        assert_eq!(project.version, Some("1.0.0".to_string()));
+        assert_eq!(project.targets.len(), 2);
+        assert_eq!(project.targets[0].name, "myapp");
+        assert_eq!(project.targets[0].target_type, CMakeTargetType::Executable);
+        assert_eq!(project.targets[1].name, "mylib");
+        assert_eq!(project.targets[1].target_type, CMakeTargetType::StaticLibrary);
+    }
+
+    #[test]
+    fn test_split_cmake_args() {
+        let args = split_cmake_args(r#"STATIC src/lib.cpp "src/with spaces.cpp""#);
+        assert_eq!(args, vec!["STATIC", "src/lib.cpp", "src/with spaces.cpp"]);
+    }
+}
+

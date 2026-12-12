@@ -2,9 +2,9 @@
 //! (kebab-case); unknown keys are rejected to catch typos.
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub project: Project,
@@ -16,7 +16,7 @@ pub struct Config {
     pub target: BTreeMap<String, TargetDef>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Project {
     pub name: String,
@@ -26,11 +26,21 @@ pub struct Project {
     pub default_target: Option<String>,
 }
 
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            version: default_version(),
+            default_target: None,
+        }
+    }
+}
+
 fn default_version() -> String {
     "0.1.0".to_owned()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Toolchain {
     pub c: Option<String>,
@@ -39,7 +49,7 @@ pub struct Toolchain {
     pub linker: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Profile {
     #[serde(default)]
@@ -54,7 +64,7 @@ pub struct Profile {
     pub defines: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CStandard {
     C99,
@@ -63,9 +73,11 @@ pub enum CStandard {
     C23,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename = "lowercase")]
 pub enum CxxStandard {
+    #[serde(rename = "c++98")]
+    Cxx98,
     #[serde(rename = "c++11")]
     Cxx11,
     #[serde(rename = "c++14")]
@@ -94,6 +106,7 @@ impl CStandard {
 impl CxxStandard {
     pub fn flag(self) -> &'static str {
         match self {
+            CxxStandard::Cxx98 => "-std=c++98",
             CxxStandard::Cxx11 => "-std=c++11",
             CxxStandard::Cxx14 => "-std=c++14",
             CxxStandard::Cxx17 => "-std=c++17",
@@ -104,7 +117,7 @@ impl CxxStandard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WarningLevel {
     None,
@@ -114,7 +127,7 @@ pub enum WarningLevel {
     Strict,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TargetDef {
     Executable(CompileTarget),
@@ -171,7 +184,7 @@ impl TargetDef {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CompileTarget {
     #[serde(default)]
@@ -194,7 +207,7 @@ pub struct CompileTarget {
     pub abi_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CustomTarget {
     pub command: Vec<String>,

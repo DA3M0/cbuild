@@ -432,7 +432,7 @@ fn convert_cmake_to_config(
         let compile_target = CompileTarget {
             flags: cmake_target.flags.clone(),
             cxx_standard: cmake_target.cxx_standard.as_deref()
-                .and_then(|std| parse_cxx_standard(std)),
+                .and_then(parse_cxx_standard),
             sources,
             includes,
             defines,

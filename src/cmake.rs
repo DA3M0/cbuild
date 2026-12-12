@@ -512,31 +512,3 @@ target_link_libraries(mylib PUBLIC pthread)
 
 
 
-#[cfg(test)]
-mod debug_tests {
-    use super::*;
-
-    #[test]
-    fn debug_parse_files_recursive() {
-        let project = parse_cmake(Path::new("/tmp/llama-migrate4/CMakeLists.txt")).unwrap();
-        let mut names: Vec<&str> = project.targets.iter().map(|t| t.name.as_str()).collect();
-        names.sort();
-        eprintln!("DBG total={}", names.len());
-        for n in &names { eprintln!("DBG-NAME {}", n); }
-    }
-
-    #[test]
-    fn debug_parse_files() {
-        for p in ["/tmp/llama-migrate4/ggml/CMakeLists.txt",
-                  "/tmp/llama-migrate4/ggml/src/CMakeLists.txt",
-                  "/tmp/llama-migrate4/src/CMakeLists.txt"] {
-            let path = Path::new(p);
-            if !path.exists() { eprintln!("DBG {} MISSING", p); continue; }
-            let project = parse_cmake(path).unwrap();
-            eprintln!("DBG {} -> {} targets", p, project.targets.len());
-            for t in &project.targets {
-                eprintln!("   {} type={:?} srcs={}", t.name, t.target_type, t.sources.len());
-            }
-        }
-    }
-}

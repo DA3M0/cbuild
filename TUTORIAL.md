@@ -1,22 +1,22 @@
-# cbuild 入门教程
+# cbuild Tutorial
 
-从零开始，逐步掌握 cbuild 的所有功能。每一步都基于上一步的成果。
+From zero to a fully configured project. Each step builds on the previous one, with expected output shown.
 
 ---
 
-## 1. 安装
+## 1. Install
 
 ```sh
-# 方式一：下载预编译（musl 静态，任何发行版可跑）
+# Option A: Download pre-built (musl static, runs on any distro)
 tar xzf cbuild-*-x86_64-unknown-linux-musl.tar.gz
 sudo install cbuild-*/cbuild /usr/local/bin/
 
-# 方式二：源码编译
+# Option B: Build from source
 git clone https://github.com/DA3M0/cbuild && cd cbuild
 cargo build --release && sudo install target/release/cbuild /usr/local/bin/
 ```
 
-验证安装：
+Verify:
 
 ```sh
 $ cbuild --version
@@ -25,27 +25,27 @@ cbuild 0.3.0
 
 ---
 
-## 2. 第一个项目
+## 2. First Project
 
 ```sh
-$ cbuild new myapp          # 创建 myapp/ 目录 + 脚手架
+$ cbuild new myapp          # creates myapp/ directory + scaffold
 $ cd myapp
 $ tree
 .
-├── cbuild.toml             ← 配置文件（唯一）
+├── cbuild.toml             ← the only config file
 └── src/
-    └── main.cpp            ← 入口源文件
+    └── main.cpp            ← entry point
 
-$ cbuild build              # 构建
+$ cbuild build              # build
   CXX src/main.cpp
   LINK ./build/debug/app
 Built `app` (2 rebuilt, 0 reused, profile debug)
 
-$ cbuild run                # 构建并运行
+$ cbuild run                # build + run
 hello from cbuild
 ```
 
-`cbuild.toml` 内容：
+The generated `cbuild.toml`:
 
 ```toml
 [project]
@@ -53,7 +53,7 @@ name = "myapp"
 version = "0.1.0"
 default-target = "app"
 
-[profile.debug]             # 默认 profile
+[profile.debug]             # default profile
 cxx-standard = "c++17"
 flags = ["-O0", "-g", "-Wall"]
 
@@ -66,40 +66,40 @@ type = "executable"
 sources = ["src/**.cpp"]
 ```
 
-`sources` 支持 glob：`src/**.cpp` 递归匹配所有 `.cpp`，排除写法 `!src/legacy/**`。
+`sources` supports globs: `src/**.cpp` recursively matches all `.cpp`; exclusions use `!src/legacy/**`.
 
 ---
 
-## 3. 日常开发循环
+## 3. Daily Development Loop
 
 ```sh
-# 编辑源码后
-$ cbuild build              # 只重编受影响的编译单元
-  CXX src/main.cpp          ← 改了这个，重编
-  LINK ./build/debug/app    ← 重链
+# After editing a source file
+$ cbuild build              # only recompiles affected units
+  CXX src/main.cpp          ← changed this, recompiled
+  LINK ./build/debug/app    ← relinked
 Built `app` (2 rebuilt, 0 reused, profile debug)
 
-# 没改动时
+# With no changes
 $ cbuild build
-Built `app` (0 rebuilt, 3 reused, profile debug)   ← 全部跳过，秒回
+Built `app` (0 rebuilt, 3 reused, profile debug)   ← all skipped, instant
 
-# touch 文件（不改内容）
+# touch a file (no content change)
 $ touch src/main.cpp
 $ cbuild build
-Built `app` (0 rebuilt, 3 reused, profile debug)   ← 时间戳不触发重编
+Built `app` (0 rebuilt, 3 reused, profile debug)   ← timestamps don't trigger rebuilds
 
-# 改了一个头文件
-$ vim include/myapp.h       # 加一行注释
-$ cbuild build              # 所有 include 这个头的编译单元精确重编
+# Modify a header file
+$ vim include/myapp.h       # add a comment
+$ cbuild build              # all units that include this header are precisely rebuilt
 ```
 
-**原理**：cbuild 用 blake3 哈希每个编译单元的完整输入（命令行 + 源码 + 递归头文件 + 编译器版本），指纹匹配就跳过。不依赖 mtime，`touch` 无效，改内容才重编。
+**How it works**: cbuild blake3-hashes each compile unit's complete input (command line + source + recursive headers + compiler version). Fingerprint match = skip. No mtime dependency, `touch` is a no-op, content change = rebuild.
 
 ---
 
-## 4. 添加一个库
+## 4. Adding a Library
 
-在项目中创建 `lib/` 目录存放库代码，`include/` 存放公开头文件：
+Create `lib/` for library code and `include/` for public headers:
 
 ```sh
 mkdir -p lib include
@@ -112,19 +112,19 @@ int triple(int x) { return x * 3; }
 EOF
 ```
 
-在 `cbuild.toml` 中添加 target：
+Add a target in `cbuild.toml`:
 
 ```toml
 [target.math]
-type = "static"                 # 静态库
+type = "static"                 # static library
 sources = ["lib/**.cpp"]
-includes = ["include"]          # 公开头文件，自动传递给依赖方
+includes = ["include"]          # public headers, propagated to dependents
 
 [target.app]
 type = "executable"
 sources = ["src/**.cpp"]
-deps = ["math"]                 # 依赖 math target
-includes = ["include"]          # 也可以自己加
+deps = ["math"]                 # depend on the math target
+includes = ["include"]          # or add your own
 ```
 
 ```sh
@@ -138,7 +138,7 @@ Built `app` (4 rebuilt, 0 reused, profile debug)
 
 ---
 
-## 5. 添加测试
+## 5. Adding Tests
 
 ```toml
 [target.math-tests]
@@ -146,7 +146,7 @@ type = "executable"
 sources = ["tests/**.cpp"]
 deps = ["math"]
 includes = ["include"]
-test = true                     # 标记为测试
+test = true                     # mark as test
 ```
 
 ```cpp
@@ -161,7 +161,7 @@ int main() {
 ```
 
 ```sh
-$ cbuild test                   # 构建并运行所有 test = true 的 executable
+$ cbuild test                   # builds & runs all test = true executables
   CXX tests/test_math.cpp
   LINK ./build/debug/math-tests
      Running `math-tests`
@@ -169,42 +169,42 @@ test `math-tests` ... ok
 test result: ok. 1 passed
 ```
 
-任何 `test = true` 的 `executable` target 都会被 `cbuild test` 构建、执行、汇总。退出码非零标记为 FAILED。
+Any `test = true` `executable` target is built, executed, and aggregated by `cbuild test`. Non-zero exit code = FAILED.
 
 ---
 
-## 6. Profile：Debug vs Release
+## 6. Profiles: Debug vs Release
 
-cbuild 内置 `debug` 和 `release` 两个 profile，默认使用 debug：
+cbuild has built-in `debug` and `release` profiles, defaulting to debug:
 
 ```sh
-$ cbuild build -p release       # 构建 release 版本
-$ cbuild build -p debug         # 切回 debug（增量，互不干扰）
+$ cbuild build -p release       # build release version
+$ cbuild build -p debug         # switch back (incremental, independent)
 ```
 
-自定义 profile（叠加在内置之上）：
+Custom profiles (overlay on top of built-ins):
 
 ```toml
-[profile.release-asan]          # 新 profile 名
+[profile.release-asan]          # new profile name
 flags = ["-O2", "-fsanitize=address"]
 link-flags = ["-fsanitize=address"]
 ```
 
-同名 profile 是**叠加**不是覆盖——内置 `release` 自动带 `-DNDEBUG`，你加的 flags 追加在后面。target 级也可以按 profile 覆盖：
+Same-name profiles **append**, not replace — built-in `release` automatically gets `-DNDEBUG`, your flags are appended after. Targets can also override per-profile:
 
 ```toml
-[target.math.profile.release]   # 只在 release 时生效
+[target.math.profile.release]   # only active in release builds
 flags = ["-O3"]
 ```
 
 ---
 
-## 7. 共享库
+## 7. Shared Libraries
 
 ```toml
 [target.math-shared]
 type = "shared"
-abi-version = "1"               # 产出 libmath.so.1 + libmath.so 符号链接
+abi-version = "1"               # produces libmath.so.1 + libmath.so symlink
 sources = ["lib/**.cpp"]
 includes = ["include"]
 ```
@@ -214,98 +214,98 @@ $ cbuild build math-shared
   CXX lib/math.cpp
   SO ./build/debug/libmath.so.1
 $ ls build/debug/
-libmath.so  libmath.so.1    # libmath.so 是开发符号链接
+libmath.so  libmath.so.1    # libmath.so is the dev symlink
 ```
 
-- 自动注入 `-Wl,-soname,libmath.so.1`
-- 自动添加 `-Wl,-rpath,$ORIGIN`（产物挪目录仍能运行）
-- 依赖方自动链接到 `libmath.so`（开发符号链接），运行时解析到 `libmath.so.1`
+- Automatically injects `-Wl,-soname,libmath.so.1`
+- Automatically adds `-Wl,-rpath,$ORIGIN` (artifacts work after moving directories)
+- Dependents link against `libmath.so` (dev symlink); runtime resolves to `libmath.so.1`
 
 ---
 
-## 8. 代码生成
+## 8. Code Generation
 
 ```toml
 [target.gen]
 type = "custom"
-command = ["sh", "tools/gen.sh"]     # command[0] 按 PATH 解析
-inputs = ["tools/gen.sh"]            # 指纹覆盖 inputs 内容
+command = ["sh", "tools/gen.sh"]     # command[0] resolved via PATH
+inputs = ["tools/gen.sh"]            # fingerprint covers input contents
 outputs = ["gen/gen.cpp", "gen/gen.h"]
-includes = ["gen"]                   # 生成的头文件目录传递给依赖方
+includes = ["gen"]                   # generated header dir propagated to dependents
 ```
 
-- 生成的 `.c/.cpp/.cc/.cxx` 自动成为**直接依赖方**的编译单元
-- `GEN` 节点依赖图位置正确：先生成，后编译
-- 改 `tools/gen.sh` → `GEN` 重跑 + 生成文件重编 + 链接重跑
-- 删掉 `outputs` 中的任何文件 → 强制重新生成
+- Generated `.c/.cpp/.cc/.cxx` files automatically become compile units of **direct dependents**
+- `GEN` node is correctly positioned in the dependency graph: generate first, compile after
+- Modify `tools/gen.sh` → `GEN` reruns + generated files recompile + relink
+- Delete any file listed in `outputs` → forces regeneration
 
 ---
 
-## 9. IDE 集成
+## 9. IDE Integration
 
 ```sh
-$ cbuild compiledb              # 生成 compile_commands.json
+$ cbuild compiledb              # generates compile_commands.json
 $ ls compile_commands.json
 ```
 
-clangd、VSCode C/C++、CLion 等工具直接读取项目根目录的 `compile_commands.json`。构建 profile 变化后重新运行即可更新。
+clangd, VSCode C/C++, CLion, etc. read `compile_commands.json` from the project root. Rerun after changing build profiles.
 
 ---
 
-## 10. 可见性：控制传递
+## 10. Visibility: Controlling Propagation
 
 ```toml
 [target.lib]
-includes = ["include"]              # PUBLIC：传递给依赖方
-private-includes = ["src/internal"] # PRIVATE：仅用于自身编译，不传递
-private-defines = ["IMPL_DETAIL"]   # 同上
-private-links = ["m"]               # 链接进自身，不向外传递
+includes = ["include"]              # PUBLIC: propagated to dependents
+private-includes = ["src/internal"] # PRIVATE: own compilation only, not propagated
+private-defines = ["IMPL_DETAIL"]   # same as above
+private-links = ["m"]               # linked into this target, not propagated
 ```
 
-这解决了 CMake 里最常见的问题之一：库的实现细节（内部头文件、内部宏）泄漏给所有依赖方。
+This solves one of the most common CMake problems: library implementation details (internal headers, internal macros) leaking to all dependents.
 
 ---
 
-## 11. 条件编译
+## 11. Conditional Compilation
 
 ```toml
 [target.cuda-backend]
 type = "static"
-platforms = ["linux"]           # 只在 Linux 上参与构建
-features = ["cuda"]             # 只在 --features cuda 时参与构建
+platforms = ["linux"]           # only participates on Linux
+features = ["cuda"]             # only participates with --features cuda
 sources = ["cuda/**.cu"]
 ```
 
 ```sh
-$ cbuild build                  # cuda-backend 被排除（有提示）
-$ cbuild build --features cuda  # cuda-backend 参与构建
+$ cbuild build                  # cuda-backend excluded (with a notice)
+$ cbuild build --features cuda  # cuda-backend participates
 ```
 
-适合：可选后端、实验性代码、平台特定实现。
+Use cases: optional backends, experimental code, platform-specific implementations.
 
 ---
 
-## 12. Workspace：多目录项目
+## 12. Workspace: Multi-Directory Projects
 
-大型项目按目录拆分为多个包，每个包有自己的 `cbuild.toml`：
+Large projects split into multiple packages, each with its own `cbuild.toml`:
 
 ```
 myproject/
-├── cbuild.toml                 ← workspace 根（只有 members + profiles）
+├── cbuild.toml                 ← workspace root (members + profiles only)
 ├── common/
-│   ├── cbuild.toml             ← 包：common
+│   ├── cbuild.toml             ← package: common
 │   ├── include/common.h
 │   └── common.cpp
 ├── core/
-│   ├── cbuild.toml             ← 包：core
+│   ├── cbuild.toml             ← package: core
 │   └── core.cpp
 └── tools/
     └── cli/
-        ├── cbuild.toml         ← 包：tools/cli
+        ├── cbuild.toml         ← package: tools/cli
         └── main.cpp
 ```
 
-根配置：
+Root configuration:
 
 ```toml
 [workspace]
@@ -315,7 +315,7 @@ members = ["common", "core", "tools/cli"]
 flags = ["-O3"]
 ```
 
-包之间用 `包名/target名` 引用：
+Packages reference each other with `package/target`:
 
 ```toml
 # tools/cli/cbuild.toml
@@ -325,13 +325,13 @@ name = "tools/cli"
 [target.cli]
 type = "executable"
 sources = ["main.cpp"]
-deps = ["common/common", "core/core"]   # 跨包依赖
+deps = ["common/common", "core/core"]   # cross-package dependencies
 ```
 
 ```sh
-$ cbuild build                  # 构建整张图（跨包依赖自动排序）
-$ cbuild build tools/cli/cli    # 构建指定 target
-$ cbuild graph                  # 跨包依赖可视化
+$ cbuild build                  # builds the full graph (cross-package deps auto-ordered)
+$ cbuild build tools/cli/cli    # build a specific target
+$ cbuild graph                  # cross-package dependency visualization
   tools/cli/cli [executable]
   ├── common/common [static]
   └── core/core [static]
@@ -339,19 +339,19 @@ $ cbuild graph                  # 跨包依赖可视化
 
 ---
 
-## 13. 模板：消除重复
+## 13. Templates: Eliminating Repetition
 
-当多个 target 有相同结构时，用模板消除重复：
+When multiple targets share the same shape, use templates:
 
 ```toml
-# 每个包可以有 [templates.X]，target 用 template = "X" 继承
+# Each package can have [templates.X], targets use template = "X" to inherit
 [templates.tool]
 type = "executable"
 includes = ["../common", "../core"]
 deps = ["common/common", "core/core"]
 warnings = "extra"
 
-# 10 个工具，每个只需 4 行：
+# 10 tools, 4 lines each:
 [target.tool-a]
 template = "tool"
 sources = ["a/**.cpp"]
@@ -360,105 +360,105 @@ sources = ["a/**.cpp"]
 template = "tool"
 sources = ["b/**.cpp"]
 
-# ... 以此类推
+# ... and so on
 ```
 
-规则：数组拼接（模板在前）、子表递归合并、标量 target 覆盖模板。支持继承链和环检测。
+Rules: arrays concatenate (template first), tables merge recursively, scalars — target overrides template. Supports inheritance chains and cycle detection.
 
 ---
 
-## 14. 安装
+## 14. Installation
 
 ```toml
 [target.app]
 type = "executable"
-install = true                              # 二进制 → <prefix>/bin
+install = true                              # binary → <prefix>/bin
 
 [target.core]
 type = "static"
-install = true                              # 库 → <prefix>/lib
-install-headers = ["include"]               # 头文件 → <prefix>/include
+install = true                              # library → <prefix>/lib
+install-headers = ["include"]               # headers → <prefix>/include
 ```
 
 ```sh
-$ cbuild install --prefix ~/.local         # 安装到 ~/.local
+$ cbuild install --prefix ~/.local         # install to ~/.local
 $ ls ~/.local/bin/app ~/.local/lib/libmath.a ~/.local/include/math.h
 ```
 
 ---
 
-## 15. 编译缓存
+## 15. Compile Cache
 
 ```toml
 [cache]
-enabled = true                  # 或 CLI --cache
-# dir = "~/.cache/cbuild"       # 默认位置
+enabled = true                  # or CLI --cache
+# dir = "~/.cache/cbuild"       # default location
 ```
 
 ```sh
-# 编译产物按指纹缓存，删掉 build/ 后从缓存恢复
+# Compile artifacts cached by fingerprint; delete build/ and recover from cache
 $ cbuild build
 Built `app` (2 rebuilt, 0 reused, profile debug)
 $ rm -rf build/
 $ cbuild build
 Built `app` (1 rebuilt, 0 reused, 1 from cache, profile debug)
-                                   ↑ 不用重编，从缓存取
+                                   ↑ no recompilation, fetched from cache
 ```
 
-适用于：切换 profile 再切回来、切换 git 分支、删除 build 目录后快速恢复。产物按完整指纹（命令+源码+头文件+编译器版本）寻址，命中即字节等价，永不过期。
+Use cases: profile switches, git branch changes, recovering after deleting build/. Artifacts are addressed by full fingerprint (command + source + headers + compiler version) — a hit is byte-identical to compiling, never stale.
 
 ---
 
-## 16. 从 CMake 迁移
+## 16. Migrating from CMake
 
 ```sh
 $ cd my-cmake-project
 $ cbuild init --from-cmake       # CMakeLists.txt → cbuild.toml
 ```
 
-- 单目录项目：生成一个 `cbuild.toml`
-- 多目录项目：生成 workspace 布局（根 + 每个有 target 的目录一个 member 文件）
-- `cbuild init --update`：项目结构变化后刷新配置
+- Single-directory projects: generates one `cbuild.toml`
+- Multi-directory projects: generates a workspace layout (root + one member file per directory with targets)
+- `cbuild init --update`: refresh config after project structure changes
 
-迁移处理了：`project()` 名称/版本/标准、`add_executable`/`add_library`（含多行）、`set()` 变量、`${VAR}` 展开、`target_include_directories/link_libraries/compile_options/compile_features`（含 PUBLIC/PRIVATE/INTERFACE）、`add_subdirectory` 递归、ALIAS/IMPORTED 跳过。
+Handles: `project()` name/version/standard, `add_executable`/`add_library` (including multi-line), `set()` variables, `${VAR}` expansion, `target_include_directories/link_libraries/compile_options/compile_features` (with PUBLIC/PRIVATE/INTERFACE), `add_subdirectory` recursion, ALIAS/IMPORTED skipping.
 
-**已知限制**：`function()` 封装的动态 target 创建、`file(GLOB)`、generator expressions (`$<...>`)、`configure_file()` 无法静态解析——迁移后需人工补齐（对 llama.cpp 覆盖 ~75% target）。
+**Known limitations**: `function()`-wrapped dynamic target creation, `file(GLOB)`, generator expressions (`$<...>`), `configure_file()` cannot be statically parsed — manual attention needed after migration (~75% target coverage for heavily engineered projects like llama.cpp).
 
 ---
 
-## 17. 从现有源码目录初始化
+## 17. Initializing from Existing Source
 
-没有构建系统的项目（或只有零散 .cpp 文件）：
+Projects without a build system (or with scattered .cpp files):
 
 ```sh
 $ cd my-existing-project
 $ ls
 src/main.cpp  src/util.cpp  lib/helper.cpp
-$ cbuild init                  # 扫描目录结构，自动推断 target
+$ cbuild init                  # scans directory structure, infers targets
 ```
 
-cbuild 检测 `main()` 位置（推断 executable）和源文件分布（推断库），生成配置。项目结构变化后用 `--update` 刷新。
+cbuild detects `main()` location (infers executable) and source file distribution (infers library), generating a config. Use `--update` after structural changes.
 
 ---
 
-## 命令速查
+## Command Reference
 
-| 命令 | 用途 |
+| Command | Purpose |
 |---|---|
-| `cbuild new <name>` | 创建新项目 |
-| `cbuild init` | 当前目录初始化（无配置）/ 扫描推断 |
-| `cbuild init --update` | 刷新配置（结构变化后） |
-| `cbuild init --from-cmake` | 从 CMakeLists.txt 迁移 |
-| `cbuild init --from-makefile` | 从 Makefile 迁移 |
-| `cbuild build [target]` | 增量构建 |
-| `cbuild build -p release` | 指定 profile |
-| `cbuild build -j 8` | 指定并行度 |
-| `cbuild build -v` | 显示完整命令 |
-| `cbuild build --cache` | 启用编译缓存 |
-| `cbuild build --features cuda` | 启用特性 |
-| `cbuild run [target] -- args` | 构建并运行 |
-| `cbuild test` | 运行所有测试 |
-| `cbuild install --prefix ~/.local` | 安装 |
-| `cbuild compiledb` | clangd 集成 |
-| `cbuild graph [--dot]` | 依赖图 |
-| `cbuild clean [--all]` | 清理 |
+| `cbuild new <name>` | Create new project |
+| `cbuild init` | Initialize current directory (no config) / scan & infer |
+| `cbuild init --update` | Refresh config (after structural changes) |
+| `cbuild init --from-cmake` | Migrate from CMakeLists.txt |
+| `cbuild init --from-makefile` | Migrate from Makefile |
+| `cbuild build [target]` | Incremental build |
+| `cbuild build -p release` | Specify profile |
+| `cbuild build -j 8` | Specify parallelism |
+| `cbuild build -v` | Show full commands |
+| `cbuild build --cache` | Enable compile cache |
+| `cbuild build --features cuda` | Enable features |
+| `cbuild run [target] -- args` | Build and run |
+| `cbuild test` | Run all tests |
+| `cbuild install --prefix ~/.local` | Install |
+| `cbuild compiledb` | clangd integration |
+| `cbuild graph [--dot]` | Dependency graph |
+| `cbuild clean [--all]` | Clean |

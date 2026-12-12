@@ -49,7 +49,7 @@ cargo build --release
 
 ## Quick Start
 
-New to cbuild? Read the [入门教程 (Tutorial)](TUTORIAL.md) — a 17-step walkthrough from install to workspace, with expected output at every step.
+New to cbuild? Read the [Tutorial](TUTORIAL.md) — a 17-step walkthrough from install to workspace, with expected output at every step.
 
 ```console
 $ cbuild new myapp        # or: cbuild init (in an existing directory)

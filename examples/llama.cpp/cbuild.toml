@@ -11,7 +11,7 @@ cxx-standard = "c++17"
 flags = ["-O3", "-march=native", "-fopenmp"]
 link-flags = ["-fopenmp"]
 
-# GGML 内核：顶层 C/C++ 混合 + CPU 后端（仅 x86 arch）
+# GGML kernel: top-level C/C++ mixed + CPU backend (x86 arch only)
 [target.ggml]
 type = "static"
 sources = [
@@ -49,14 +49,14 @@ defines = ["GGML_USE_OPENMP", "_GNU_SOURCE", "GGML_USE_CPU"]
 warnings = "none"
 links = ["m", "dl", "pthread"]
 
-# llama 主库
+# llama main library
 [target.llama]
 type = "static"
 sources = ["src/**.cpp"]
 includes = ["include", "src", "gen"]
 deps = ["ggml"]
 
-# cpp-httplib：split 模式，实现 TU 单独编译
+# cpp-httplib: split mode, implementation TU compiled separately
 [target.httplib]
 type = "static"
 sources = ["vendor/cpp-httplib/httplib.cpp"]
@@ -69,7 +69,7 @@ defines = [
 ]
 warnings = "none"
 
-# common 工具库（vendored header-only 库走 -I）
+# common utility library (vendored header-only libs via -I)
 [target.common]
 type = "static"
 sources = ["common/**.cpp"]
@@ -77,7 +77,7 @@ includes = [".", "common", "vendor/nlohmann", "vendor/cpp-httplib", "vendor", "v
 deps = ["llama", "httplib"]
 warnings = "none"
 
-# 推理基准工具：真实跑模型
+# inference benchmark tool: runs real models
 [target.bench]
 type = "executable"
 sources = ["tools/llama-bench/**.cpp"]

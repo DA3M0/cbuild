@@ -278,10 +278,8 @@ pub fn run_init(
             config.target.insert(inferred_target.name.clone(), target_def);
         }
 
-        // Set default target
-        if let Some(first) = config.target.keys().next() {
-            config.project.default_target = Some(first.clone());
-        }
+        // Set default target: prefer the largest executable
+        config.project.default_target = Some(pick_default_target(&config));
 
         // Empty project: fall back to the scaffold template so the user
         // always gets a buildable configuration.
@@ -453,13 +451,27 @@ fn convert_cmake_to_config(
         config.target.insert(cmake_target.name, target_def);
     }
 
-    // Set default target
-    if config.project.default_target.is_none()
-        && let Some(first) = config.target.keys().next() {
-            config.project.default_target = Some(first.clone());
-        }
+    // Set default target: prefer the executable with the most sources
+    // (usually the project's main program), else any executable, else the
+    // first target alphabetically.
+    if config.project.default_target.is_none() {
+        config.project.default_target = Some(pick_default_target(&config));
+    }
 
     Ok(config)
+}
+
+/// Choose the most representative default target: largest executable first.
+fn pick_default_target(config: &Config) -> String {
+    let mut exes: Vec<(&String, usize)> = config.target.iter()
+        .filter(|(_, d)| matches!(d, crate::config::TargetDef::Executable(_)))
+        .map(|(k, d)| (k, d.compile().map(|c| c.sources.len()).unwrap_or(0)))
+        .collect();
+    exes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    if let Some((name, _)) = exes.first() {
+        return (*name).clone();
+    }
+    config.target.keys().next().cloned().unwrap_or_else(|| "app".to_owned())
 }
 
 /// Convert Makefile project to cbuild config
@@ -569,11 +581,15 @@ fn convert_makefile_to_config(
         config.target.insert(make_target.name.clone(), target_def);
     }
 
-    // Set default target
-    if config.project.default_target.is_none()
-        && let Some(first) = config.target.keys().next() {
-            config.project.default_target = Some(first.clone());
-        }
+    // Set default target: prefer an executable, fall back to the first target.
+    if config.project.default_target.is_none() {
+        let exe = config.target.iter()
+            .find(|(_, d)| matches!(d, TargetDef::Executable(_)))
+            .map(|(k, _)| k.clone());
+        config.project.default_target = Some(
+            exe.or_else(|| config.target.keys().next().cloned()).unwrap_or_default(),
+        );
+    }
 
     Ok(config)
 }

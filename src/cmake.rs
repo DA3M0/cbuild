@@ -62,6 +62,23 @@ pub fn parse_cmake(path: &Path) -> Result<crate::cmake::CMakeProject> {
     let mut project = CMakeProject::default();
     let lines: Vec<&str> = content.lines().collect();
 
+    // Pass 1: collect all set(VAR value) definitions so `${VAR}` references
+    // in later commands can be expanded.
+    let mut variables: HashMap<String, String> = HashMap::new();
+    for line in &lines {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((_, args)) = parse_command(line, "set") {
+            let args = split_cmake_args(args);
+            if args.len() >= 2 {
+                // Only single-value sets are expandable; lists stay literal.
+                variables.insert(args[0].clone(), args[1].clone());
+            }
+        }
+    }
+
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
@@ -71,17 +88,28 @@ pub fn parse_cmake(path: &Path) -> Result<crate::cmake::CMakeProject> {
             continue;
         }
 
-        // Handle line continuations
+        // Handle line continuations and multi-line command calls:
+        // CMake allows a command to span lines until its parens balance
+        // (e.g. `add_library(foo\n  a.c\n  b.c)`), plus `\` continuations.
         let mut full_line = line.to_string();
-        while full_line.ends_with('\\') {
-            full_line.pop();
-            if i >= lines.len() {
-                break;
+        let mut open_parens = unbalanced_parens(&full_line);
+        while (open_parens > 0 || full_line.ends_with('\\')) && i < lines.len() {
+            if full_line.ends_with('\\') {
+                full_line.pop();
             }
-            full_line.push_str(lines[i].trim_start());
+            full_line.push(' ');
+            full_line.push_str(lines[i].trim());
+            open_parens = unbalanced_parens(&full_line);
             i += 1;
         }
-        let line = full_line.trim();
+        // Expand ${VAR} references (single pass; unknown vars become empty
+        // so `${CMAKE_CURRENT_SOURCE_DIR}` style paths resolve relative).
+        let expanded = expand_cmake_vars(
+            &full_line,
+            &variables,
+            path.parent().unwrap_or(Path::new(".")),
+        );
+        let line = expanded.trim();
 
         if let Some((_, args)) = parse_command(line, "project") {
             parse_project_args(args, &mut project);
@@ -126,6 +154,15 @@ fn parse_target(cmd: &str, args: &str) -> Option<CMakeTarget> {
     }
 
     let name = args[0].to_string();
+    // Targets named via unresolvable variables (${ARGN}, function params)
+    // or with no real sources cannot be migrated.
+    if name.contains("${") || name.contains('$') {
+        return None;
+    }
+    // ALIAS and IMPORTED targets are references, not buildable units.
+    if args[1..].iter().any(|a| matches!(a.to_uppercase().as_str(), "ALIAS" | "IMPORTED")) {
+        return None;
+    }
     let target_type = match cmd {
         "add_executable" => CMakeTargetType::Executable,
         "add_library" => {
@@ -135,10 +172,12 @@ fn parse_target(cmd: &str, args: &str) -> Option<CMakeTarget> {
                     "SHARED" => CMakeTargetType::SharedLibrary,
                     "MODULE" => CMakeTargetType::ModuleLibrary,
                     "INTERFACE" => CMakeTargetType::InterfaceLibrary,
-                    _ => CMakeTargetType::Unknown,
+                    // No keyword: CMake defaults to STATIC when
+                    // BUILD_SHARED_LIBS is off (the common case).
+                    _ => CMakeTargetType::StaticLibrary,
                 }
             } else {
-                CMakeTargetType::Unknown
+                CMakeTargetType::StaticLibrary
             }
         }
         _ => CMakeTargetType::Unknown,
@@ -162,10 +201,69 @@ fn parse_target(cmd: &str, args: &str) -> Option<CMakeTarget> {
     };
 
     for arg in &args[sources_start..] {
-        target.sources.push(PathBuf::from(arg.trim()));
+        let arg = arg.trim();
+        if arg.is_empty() || arg.contains("${") || arg.starts_with("$") {
+            continue; // unresolvable function parameters (${ARGN} etc.)
+        }
+        target.sources.push(PathBuf::from(arg));
+    }
+
+    if target.sources.is_empty() {
+        return None; // nothing migrated for this target
     }
 
     Some(target)
+}
+
+/// Count parens outside double-quoted strings (may be negative).
+fn unbalanced_parens(line: &str) -> i64 {
+    let mut depth: i64 = 0;
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next(); // skip escaped char
+            }
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Expand `${VAR}` references in a CMake line.
+///
+/// - `set()`-defined variables resolve to their value
+/// - `CMAKE_CURRENT_SOURCE_DIR` resolves to the CMakeLists directory
+/// - `CMAKE_CURRENT_BINARY_DIR` resolves to the same directory (build
+///   outputs are not reproducible; the config is a starting point)
+/// - unknown variables expand to empty, making dependent items skippable
+fn expand_cmake_vars(line: &str, vars: &HashMap<String, String>, dir: &Path) -> String {
+    let mut out = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{'
+            && let Some(close) = line[i..].find('}')
+        {
+                let var = &line[i + 2..i + close];
+                let value = match var {
+                    "CMAKE_CURRENT_SOURCE_DIR" | "CMAKE_CURRENT_BINARY_DIR" => {
+                        dir.to_string_lossy().to_string()
+                    }
+                    _ => vars.get(var).cloned().unwrap_or_default(),
+                };
+                out.push_str(&value);
+                i += close + 1;
+                continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// Parse a command like `command(args...)` returning (command_name, args_string)
@@ -288,3 +386,33 @@ target_link_libraries(mylib PUBLIC pthread)
     }
 }
 
+
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_parse_files_recursive() {
+        let project = parse_cmake(Path::new("/tmp/llama-migrate4/CMakeLists.txt")).unwrap();
+        let mut names: Vec<&str> = project.targets.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        eprintln!("DBG total={}", names.len());
+        for n in &names { eprintln!("DBG-NAME {}", n); }
+    }
+
+    #[test]
+    fn debug_parse_files() {
+        for p in ["/tmp/llama-migrate4/ggml/CMakeLists.txt",
+                  "/tmp/llama-migrate4/ggml/src/CMakeLists.txt",
+                  "/tmp/llama-migrate4/src/CMakeLists.txt"] {
+            let path = Path::new(p);
+            if !path.exists() { eprintln!("DBG {} MISSING", p); continue; }
+            let project = parse_cmake(path).unwrap();
+            eprintln!("DBG {} -> {} targets", p, project.targets.len());
+            for t in &project.targets {
+                eprintln!("   {} type={:?} srcs={}", t.name, t.target_type, t.sources.len());
+            }
+        }
+    }
+}
